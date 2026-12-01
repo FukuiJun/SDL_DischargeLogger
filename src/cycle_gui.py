@@ -117,7 +117,7 @@ class CycleApp:
         gui.App._set_window_icon(self)
 
         self._build()
-        for var in (self.maker_var, self.full_var, self.current_var, self.cutoff_var, self.interval_var,
+        for var in (self.maker_var, self.full_var, self.current_var, self.cutoff_var,
                     self.number_var, self.done_ma_var, self.done_s_var, self.max_h_var, self.cycles_var):
             var.trace_add("write", lambda *_: self._refresh())
         self._refresh()
@@ -277,7 +277,7 @@ class CycleApp:
         self.done_s_var = tk.StringVar(value=f"{s.charge_done_s:g}")
         self.max_h_var = tk.StringVar(value=f"{s.charge_max_h:g}")
         self.cycles_var = tk.StringVar(value=str(s.cycles))
-        self.interval_var = tk.StringVar(value=recorder.format_interval(s.interval))
+        self.interval_var = tk.StringVar(value=f"{s.interval:g}")
         self.folder_var = tk.StringVar(value=s.folder)
         self.boxes: list[BoxEntry] = []
 
@@ -311,7 +311,11 @@ class CycleApp:
         box(cell, self.max_h_var, 60)
         note(cell, "サイクル数")
         box(cell, self.cycles_var, 52)
-        box(row(5, "取得周期 [s]"), self.interval_var, expand=True)
+        # 取得周期は 1・2・5・10 秒から選ぶ（メーカーと同じボタン形式）
+        self.interval_segment = Segmented(row(5, "取得周期 [s]"), f, self.interval_var,
+                                          [(f"{v:g}", f"{v:g}") for v in cycle_settings.INTERVAL_PRESETS])
+        self.interval_segment.frame.pack(fill="x")
+        self.segments.append(self.interval_segment)
         cell = row(6, "保存先")
         self.folder_btn = FlatButton(cell, f, "参照", self.on_browse, height=30, size=12, padx=10)
         self.folder_btn.frame.pack(side="right", padx=(px(6), 0))
@@ -647,7 +651,9 @@ class CycleApp:
             cycles = 0
         if not lo <= cycles <= hi:
             raise InputError(f"サイクル数は {lo}〜{hi} の整数で入力してください")
-        interval = parse_number(self.interval_var.get(), "取得周期", *settings_mod.INTERVAL_RANGE, "秒", 1)
+        interval = float(self.interval_var.get() or 0)
+        if interval not in cycle_settings.INTERVAL_PRESETS:
+            raise InputError("取得周期は 1・2・5・10 秒から選んでください")
         return CycleConditions(maker=self.maker_var.get() or None, full_voltage=self.full_var.get() or None,
                                model=self.model_var.get().strip(), current=current, cutoff=cutoff, interval=interval,
                                charge_done_ma=done_ma, charge_done_s=done_s, charge_max_h=max_h, cycles=cycles,
@@ -885,7 +891,6 @@ class CycleApp:
             s.folder = self.folder_var.get()
         for name, var, rng in (("current", self.current_var, settings_mod.CURRENT_RANGE),
                                ("cutoff", self.cutoff_var, settings_mod.CUTOFF_RANGE),
-                               ("interval", self.interval_var, settings_mod.INTERVAL_RANGE),
                                ("charge_done_ma", self.done_ma_var, cycle_settings.CHARGE_DONE_MA_RANGE),
                                ("charge_done_s", self.done_s_var, cycle_settings.CHARGE_DONE_S_RANGE),
                                ("charge_max_h", self.max_h_var, cycle_settings.CHARGE_MAX_H_RANGE)):
@@ -898,6 +903,8 @@ class CycleApp:
                 s.cycles = cycles
         except ValueError:
             pass
+        if self.interval_var.get() and float(self.interval_var.get()) in cycle_settings.INTERVAL_PRESETS:
+            s.interval = float(self.interval_var.get())
         s.final_charge = self.final_charge_var.get()
         s.keep_awake = self.keep_awake_var.get()
         s.sound = self.sound_var.get()

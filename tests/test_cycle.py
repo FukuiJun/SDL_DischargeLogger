@@ -189,6 +189,12 @@ def test_cycle_settings_roundtrip(app_dir, tmp_path):
     assert cycle_settings.save(s)
     assert (app_dir / "sdl_cycle_settings.json").exists()
     assert cycle_settings.load() == s
+    (app_dir / "sdl_cycle_settings.json").write_text('{"interval": 0.5}', encoding="utf-8")
+    assert cycle_settings.load().interval == 1.0  # 選択肢にない値は初期値（1 秒）
+    (app_dir / "sdl_cycle_settings.json").write_text('{"interval": true}', encoding="utf-8")
+    assert cycle_settings.load().interval == 1.0
+    (app_dir / "sdl_cycle_settings.json").write_text('{"interval": 5}', encoding="utf-8")
+    assert cycle_settings.load().interval == 5.0
 
 
 # ---- 画面 ----
@@ -268,16 +274,17 @@ def test_cycle_gui_run_to_done(cycle_app, bench, tmp_path):
     app.done_ma_var.set("10")
     app.done_s_var.set("0.3")
     app.cycles_var.set("1")
-    app.interval_var.set("0.2")
+    app.interval_segment.radios[0].invoke()  # 1 秒
     app.final_charge_var.set(False)
     app.onoff_btn.invoke()
     assert pump(app.root, lambda: app.state == "running")
     assert app.phase_label["text"] == "充電" and app.load_label["text"] == "LOAD OFF"
     assert "1/1 サイクル" in app.state_label["text"]
     assert all(str(b.entry["state"]) == "disabled" for b in app.boxes)
-    assert pump(app.root, lambda: app.phase_label["text"] == "放電", timeout=30)
+    assert all(str(rb["state"]) == "disabled" for rb in app.interval_segment.radios)
+    assert pump(app.root, lambda: app.phase_label["text"] == "放電", timeout=60)
     assert app.load_label["text"] == "LOAD ON"
-    assert pump(app.root, lambda: app.state == "done", timeout=30)
+    assert pump(app.root, lambda: app.state == "done", timeout=60)
     assert app.state_label["text"] == "完了"
     assert app.csv_btn.enabled and app.graph_btn.enabled
     assert "サイクル試験（放電 1 回）が終わりました" in app.message_var.get()
@@ -298,4 +305,22 @@ def test_cycle_gui_input_checks(cycle_app):
         app.read_conditions()
     app.max_h_var.set("2")
     c = app.read_conditions()
-    assert (c.charge_done_ma, c.charge_done_s, c.charge_max_h, c.cycles, c.von) == (10, 60, 2, 3, 3.4)
+    assert (c.charge_done_ma, c.charge_done_s, c.charge_max_h, c.cycles, c.von, c.interval) == (10, 60, 2, 3, 3.4, 1.0)
+
+
+@needs_display
+def test_cycle_gui_interval_presets(cycle_app, app_dir):
+    """取得周期は 1・2・5・10 秒から選ぶ（初期値 1 秒）。選んだ値は次回も使う"""
+    import cycle_gui
+
+    app = cycle_app
+    assert [str(rb["text"]) for rb in app.interval_segment.radios] == ["1", "2", "5", "10"]
+    assert app.interval_var.get() == "1"
+    app.interval_segment.radios[2].invoke()
+    assert app.read_conditions().interval == 5.0
+    app.interval_var.set("0.2")  # 選択肢にない値は使わない
+    with pytest.raises(cycle_gui.InputError, match="1・2・5・10 秒"):
+        app.read_conditions()
+    app.interval_segment.radios[3].invoke()
+    app._remember_settings()
+    assert app.settings.interval == 10.0

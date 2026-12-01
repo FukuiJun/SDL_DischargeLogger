@@ -1,7 +1,7 @@
 """SDL_CycleLogger の設定ファイル（sdl_cycle_settings.json。exe と同じフォルダ）
 
 保存する項目: SDL の IP・ポート、Arduino の COM ポート、保存先、放電電流、終止電圧、充電完了の電流と時間、
-充電の上限時間、サイクル数、最後に充電、取得周期、測定中継続表示、測定終了音。
+充電の上限時間、サイクル数、最後に充電、取得周期（1・2・5・10 秒のどれか）、測定中継続表示、測定終了音。
 メーカー・満充電電圧・型番・番号・備考は保存しない（SDL_DischargeLogger と同じ）。
 """
 
@@ -13,7 +13,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 import paths
-from settings import CURRENT_RANGE, CUTOFF_RANGE, DEFAULT_HOST, DEFAULT_PORT, INTERVAL_RANGE, PORT_RANGE
+from settings import CURRENT_RANGE, CUTOFF_RANGE, DEFAULT_HOST, DEFAULT_PORT, PORT_RANGE
 
 log = logging.getLogger("sdl.cycle.settings")
 
@@ -22,6 +22,7 @@ CHARGE_DONE_MA_RANGE = (0.0, 1000.0)
 CHARGE_DONE_S_RANGE = (0.0, 3600.0)
 CHARGE_MAX_H_RANGE = (0.1, 24.0)
 CYCLES_RANGE = (1, 100)
+INTERVAL_PRESETS = (1.0, 2.0, 5.0, 10.0)  # 取得周期は この中から選ぶ [s]（BQ27426 は約 1 秒ごとに値を更新する）
 
 
 @dataclass
@@ -69,7 +70,9 @@ def load(path: Path | None = None) -> CycleSettings:
         s.port = data["port"]
     if isinstance(data.get("folder"), str) and data["folder"] and Path(data["folder"]).is_dir():
         s.folder = data["folder"]
-    for name, rng in (("current", CURRENT_RANGE), ("cutoff", CUTOFF_RANGE), ("interval", INTERVAL_RANGE),
+    if _in_range(data.get("interval"), 0, 60) and data["interval"] in INTERVAL_PRESETS:  # true などは 1 とみなさない
+        s.interval = float(data["interval"])
+    for name, rng in (("current", CURRENT_RANGE), ("cutoff", CUTOFF_RANGE),
                       ("charge_done_ma", CHARGE_DONE_MA_RANGE), ("charge_done_s", CHARGE_DONE_S_RANGE),
                       ("charge_max_h", CHARGE_MAX_H_RANGE)):
         if _in_range(data.get(name), *rng):
