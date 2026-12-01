@@ -29,8 +29,9 @@ import recorder
 import settings as settings_mod
 import theme
 from arduino_client import ArduinoClient, ArduinoError
-from cycle_session import (END_REASON_DONE, PHASE_CHARGE, PHASE_DISCHARGE, CycleConditions, CycleSession,
-                           CycleStartError)
+from anomaly import AnomalyLimits
+from cycle_session import (END_REASON_ANOMALY, END_REASON_DONE, PHASE_CHARGE, PHASE_DISCHARGE, CycleConditions,
+                           CycleSession, CycleStartError)
 from display import DASH
 from gui import BoxEntry, FlatButton, InputError, LcdCanvas, LoadKey, Segmented, hline, parse_number, try_number
 from sdl_client import CONNECT_ERROR_MESSAGE, SDLClient, SDLError
@@ -52,6 +53,7 @@ STOPPING = "stopping"
 DONE = "done"           # 完了（結果を表示中）
 
 CLOSE_QUESTION = "サイクル試験中です。止めて終了しますか？"
+IDLE_ALERT_COUNT = 3   # 待機中の異常（給電を止めているのに充電電流・負荷 OFF なのに放電電流）がこの回数続いたら知らせる
 CLOSE_DETAIL = "負荷 OFF・給電停止にして、ここまでのデータを保存してから終了します"
 
 
@@ -105,6 +107,8 @@ class CycleApp:
         self._graph_key = None
         self.time_span: float | None = None
         self.values: dict[str, float | None] = dict.fromkeys(("v", "i", "p", "gi", "soc", "elapsed"))
+        self._idle_counts = {"charge": 0, "load": 0}
+        self._idle_alert: str | None = None   # 待機中に知らせている異常
 
         root.title(APP_TITLE)
         root.configure(bg=C["chassis"])
@@ -118,7 +122,7 @@ class CycleApp:
 
         self._build()
         for var in (self.current_var, self.cutoff_var, self.interval_var, self.number_var, self.done_ma_var,
-                    self.done_s_var, self.max_h_var, self.cycles_var):
+                    self.done_s_var, self.max_h_var, self.cycles_var, self.max_v_var, self.max_t_var):
             var.trace_add("write", lambda *_: self._refresh())
         self._refresh()
         root.after(POLL_MS, self._poll)
@@ -268,6 +272,8 @@ class CycleApp:
         self.done_s_var = tk.StringVar(value=f"{s.charge_done_s:g}")
         self.max_h_var = tk.StringVar(value=f"{s.charge_max_h:g}")
         self.cycles_var = tk.StringVar(value=str(s.cycles))
+        self.max_v_var = tk.StringVar(value=f"{s.max_voltage:.2f}")
+        self.max_t_var = tk.StringVar(value=f"{s.max_temp:g}")
         self.interval_var = tk.StringVar(value=f"{s.interval:g}")
         self.folder_var = tk.StringVar(value=s.folder)
         self.boxes: list[BoxEntry] = []
@@ -302,12 +308,18 @@ class CycleApp:
         box(cell, self.max_h_var, 60)
         note(cell, "サイクル数")
         box(cell, self.cycles_var, 52)
+        # 異常検知：電圧・温度の上限（ほかの異常は固定のしきい値。README の「異常検知」）
+        cell = row(5, "異常検知")
+        box(cell, self.max_v_var, 60)
+        note(cell, "V 以下")
+        box(cell, self.max_t_var, 52)
+        note(cell, "℃ 以下")
         # 取得周期は 1・2・5・10 秒から選ぶ（ボタン形式）
-        self.interval_segment = Segmented(row(5, "取得周期 [s]"), f, self.interval_var,
+        self.interval_segment = Segmented(row(6, "取得周期 [s]"), f, self.interval_var,
                                           [(f"{v:g}", f"{v:g}") for v in cycle_settings.INTERVAL_PRESETS])
         self.interval_segment.frame.pack(fill="x")
         self.segments.append(self.interval_segment)
-        cell = row(6, "保存先")
+        cell = row(7, "保存先")
         self.folder_btn = FlatButton(cell, f, "参照", self.on_browse, height=30, size=12, padx=10)
         self.folder_btn.frame.pack(side="right", padx=(px(6), 0))
         self.folder_box = BoxEntry(cell, self.folder_var, f.ui_px(12))
@@ -464,7 +476,10 @@ class CycleApp:
             text, color = "停止しています…", C["lcd-white"]
         elif s == DONE and self.result is not None:
             reason = self.result.end_reason
-            text, color = ("完了" if reason == END_REASON_DONE else f"完了: {reason}"), C["lcd-white"]
+            if reason == END_REASON_ANOMALY:
+                text, color = "● 異常停止（負荷 OFF・給電停止）", C["lcd-warn"]
+            else:
+                text, color = ("完了" if reason == END_REASON_DONE else f"完了: {reason}"), C["lcd-white"]
         elif not self.ready:
             missing = [n for n, cl in (("SDL", self.sdl), ("Arduino", self.arduino)) if cl is None]
             text, color = f"未接続（{'・'.join(missing)}）", C["lcd-label"]
@@ -611,6 +626,10 @@ class CycleApp:
                     values.update(gi=g.current_ma, soc=g.soc)
                 except ArduinoError:
                     values.update(gi=None, soc=None)
+                try:
+                    values["_charge_on"] = arduino.charge_state()
+                except ArduinoError:
+                    values["_charge_on"] = None
             if not stop.is_set():
                 self.ui_queue.put((self._on_idle_values, (stop, values)))
             stop.wait(IDLE_INTERVAL)
@@ -618,7 +637,34 @@ class CycleApp:
     def _on_idle_values(self, stop, values) -> None:
         if stop.is_set() or self.running:
             return
+        charge_on = values.pop("_charge_on", None)
         self._set_values(**values)
+        self._watch_idle(values.get("i"), values.get("gi"), charge_on)
+
+    def _watch_idle(self, sdl_current, gauge_ma, charge_on) -> None:
+        """試験していないあいだも、給電を止めているのに充電電流・負荷 OFF なのに放電電流が流れていないか見る"""
+        lim = AnomalyLimits()
+        found = {"charge": charge_on is False and gauge_ma is not None and gauge_ma > lim.leak_charge_ma,
+                 "load": sdl_current is not None and sdl_current > lim.leak_load_a}
+        for key, bad in found.items():
+            self._idle_counts[key] = self._idle_counts[key] + 1 if bad else 0
+        if self._idle_counts["charge"] >= IDLE_ALERT_COUNT:
+            text = (f"待機中（給電停止）なのに充電電流が流れています（BQ27426 {gauge_ma:+.0f} mA）。"
+                    "BQ51013B の EN1/EN2 と送電器を確認してください")
+        elif self._idle_counts["load"] >= IDLE_ALERT_COUNT:
+            text = f"待機中（負荷 OFF）なのに放電電流が流れています（SDL {sdl_current:.3f} A）。SDL を確認してください"
+        else:
+            if self._idle_alert and not any(self._idle_counts.values()):
+                self._idle_alert = None
+                self.message("待機中の異常はおさまりました")
+            return
+        if self._idle_alert is None:
+            self._idle_alert = text
+            log.error("待機中の異常: %s", text)
+            self.message(text, "error")
+            if self.sound_var.get():
+                self._stop_alarm()
+                self._alarm = notify.start_alarm(notify.ALERT)
 
     # ================================================================== 試験
     def _sanitize_number(self) -> None:
@@ -641,6 +687,10 @@ class CycleApp:
         done_ma = parse_number(self.done_ma_var.get(), "充電完了の電流", *cycle_settings.CHARGE_DONE_MA_RANGE, "mA", 0)
         done_s = parse_number(self.done_s_var.get(), "充電完了の時間", *cycle_settings.CHARGE_DONE_S_RANGE, "秒", 0)
         max_h = parse_number(self.max_h_var.get(), "充電上限", *cycle_settings.CHARGE_MAX_H_RANGE, "時間", 1)
+        max_v = parse_number(self.max_v_var.get(), "異常検知の電圧の上限", *cycle_settings.MAX_VOLTAGE_RANGE, "V", 2)
+        max_t = parse_number(self.max_t_var.get(), "異常検知の温度の上限", *cycle_settings.MAX_TEMP_RANGE, "℃", 0)
+        if max_v <= cutoff:
+            raise InputError("異常検知の電圧の上限は終止電圧より高くしてください")
         lo, hi = cycle_settings.CYCLES_RANGE
         try:
             cycles = int(self.cycles_var.get().strip())
@@ -654,7 +704,7 @@ class CycleApp:
         return CycleConditions(model=self.model_var.get().strip(), current=current, cutoff=cutoff, interval=interval,
                                charge_done_ma=done_ma, charge_done_s=done_s, charge_max_h=max_h, cycles=cycles,
                                final_charge=self.final_charge_var.get(), von=round(cutoff - gui.VON_OFFSET_V, 3),
-                               number=self.number_var.get())
+                               number=self.number_var.get(), max_voltage=max_v, max_temp=max_t)
 
     def on_onoff(self) -> None:
         if self.state == RUNNING:
@@ -740,8 +790,12 @@ class CycleApp:
         if result.csv_path is None:
             text, level = result.error or "保存できませんでした", "error"
         else:
-            head = (f"サイクル試験（放電 {n} 回）が終わりました。" if result.end_reason == END_REASON_DONE
-                    else f"{result.end_reason}で停止しました。")
+            if result.end_reason == END_REASON_DONE:
+                head = f"サイクル試験（放電 {n} 回）が終わりました。"
+            elif result.end_reason == END_REASON_ANOMALY:
+                head = "異常を検知して止めました（負荷 OFF・給電停止）。"
+            else:
+                head = f"{result.end_reason}で停止しました。"
             text, level = f"{head}保存しました: {result.csv_path}", "info"
         if problems:
             level = "error"
@@ -889,7 +943,9 @@ class CycleApp:
                                ("cutoff", self.cutoff_var, settings_mod.CUTOFF_RANGE),
                                ("charge_done_ma", self.done_ma_var, cycle_settings.CHARGE_DONE_MA_RANGE),
                                ("charge_done_s", self.done_s_var, cycle_settings.CHARGE_DONE_S_RANGE),
-                               ("charge_max_h", self.max_h_var, cycle_settings.CHARGE_MAX_H_RANGE)):
+                               ("charge_max_h", self.max_h_var, cycle_settings.CHARGE_MAX_H_RANGE),
+                               ("max_voltage", self.max_v_var, cycle_settings.MAX_VOLTAGE_RANGE),
+                               ("max_temp", self.max_t_var, cycle_settings.MAX_TEMP_RANGE)):
             value = try_number(var.get(), rng)
             if value is not None:
                 setattr(s, name, value)

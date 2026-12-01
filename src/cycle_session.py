@@ -23,6 +23,7 @@ from pathlib import Path
 
 import cycle_plotting
 import recorder
+from anomaly import AnomalyDetector, AnomalyLimits
 from arduino_client import ArduinoClient, ArduinoError, GaugeError, GaugeReading
 from recorder import CSV_ENCODING, CSV_NEWLINE, Integrator, PartialWriter, _csv_line
 from sdl_client import SDLClient, SDLConnectionError, SDLError, SDLResponseError
@@ -41,6 +42,8 @@ END_REASON_MANUAL = recorder.END_REASON_MANUAL
 END_REASON_COMM_LOST = recorder.END_REASON_COMM_LOST
 END_REASON_WRITE_ERROR = recorder.END_REASON_WRITE_ERROR
 END_REASON_ERROR = recorder.END_REASON_ERROR
+END_REASON_ANOMALY = "異常停止"   # 異常検知（anomaly.py）で止めた
+CHARGE_MISMATCH_LIMIT = 2         # Arduino の給電の状態が指示と違うことがこの回数続いたら異常
 
 CUTOFF_CONSECUTIVE = 3
 MAX_INVALID = 10            # 数値でない応答・BQ27426 を読めないことがこの回数続いたら止める
@@ -70,6 +73,8 @@ class CycleConditions:
     final_charge: bool = True      # 最後にもう一度充電して終える
     von: float | None = None       # 開始時に SDL に設定する Von [V]
     number: str = ""
+    max_voltage: float = 4.30      # 異常検知：電圧の上限 [V]
+    max_temp: float = 50.0         # 異常検知：BQ27426 の温度の上限 [℃]
 
 
 @dataclass
@@ -132,6 +137,7 @@ class CycleResult:
     load_off_ok: bool = True
     charge_off_ok: bool = True
     stopped_by_user: bool = False
+    anomaly: str | None = None         # 異常検知で止めたときの内容
     records: list[CycleRecord] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
 
@@ -145,7 +151,7 @@ def run_name(start: datetime, cond: CycleConditions) -> str:
 class CycleSession:
     def __init__(self, sdl: SDLClient, arduino: ArduinoClient, folder: Path, conditions: CycleConditions, *,
                  note: str = "", reconnect_attempts: int = RECONNECT_ATTEMPTS,
-                 reconnect_interval: float = RECONNECT_INTERVAL):
+                 reconnect_interval: float = RECONNECT_INTERVAL, anomaly_limits: AnomalyLimits | None = None):
         self.sdl = sdl
         self.arduino = arduino
         self.folder = Path(folder)
@@ -175,6 +181,11 @@ class CycleSession:
         self._invalid = 0
         self._gauge_invalid = 0
         self._below = 0
+        # anomaly_limits はテストで待ち時間などを短くするとき。ふだんは電圧・温度の上限だけ試験条件から
+        limits = anomaly_limits or AnomalyLimits(max_voltage=conditions.max_voltage, max_temp=conditions.max_temp)
+        self._detector = AnomalyDetector(limits, conditions.current)
+        self._charge_on: bool | None = None   # 直前に Arduino から読んだ給電の状態
+        self._charge_mismatch = 0
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._finished = threading.Event()
@@ -226,6 +237,8 @@ class CycleSession:
             lines.append("放電容量: " + " / ".join(f"{r.discharge_mah:.1f}" for r in done) + " mAh")
         if self.result is not None:
             lines.append(f"終了理由: {self.result.end_reason}")
+            if self.result.anomaly:
+                lines.append(f"異常: {self.result.anomaly.split('。')[0]}")
         return lines
 
     # ---- 開始 ----
@@ -383,6 +396,11 @@ class CycleSession:
             if outcome == "skip":  # 今回は測れなかった（前回の値で判定しない）
                 continue
             s = self.latest
+            anomaly = self._check_anomaly(s)
+            if anomaly:
+                log.error("異常を検知して停止します: %s", anomaly)
+                self._finish(END_REASON_ANOMALY, error=anomaly)
+                return
             if self.phase == PHASE_CHARGE:
                 reason = self._charge_done(s)
                 if reason and not self._end_charge(reason):
@@ -391,6 +409,25 @@ class CycleSession:
                 self._below = self._below + 1 if s.voltage <= c.cutoff else 0
                 if self._below >= CUTOFF_CONSECUTIVE and not self._end_discharge():
                     return
+
+    def _check_anomaly(self, s: CycleSample) -> str | None:
+        """異常の内容（なければ None）。Arduino の給電の状態が指示と違えば、まず指示し直す"""
+        expected = self.phase == PHASE_CHARGE
+        if self._charge_on is not None and self._charge_on != expected:
+            self._charge_mismatch += 1
+            log.warning("Arduino の給電の状態が指示と違います（指示 %s、Arduino %s、%d 回目）",
+                        "ON" if expected else "OFF", "ON" if self._charge_on else "OFF", self._charge_mismatch)
+            if self._charge_mismatch >= CHARGE_MISMATCH_LIMIT:
+                return (f"Arduino の給電の状態が指示と違います（指示 {'ON' if expected else 'OFF'}、"
+                        f"Arduino {'ON' if self._charge_on else 'OFF'}）。Arduino が再起動した可能性があります")
+            try:
+                self.arduino.set_charge(expected)
+            except ArduinoError as e:
+                log.warning("給電の状態を指示し直せませんでした: %s", e)
+        elif self._charge_on is not None:
+            self._charge_mismatch = 0
+        since = time.monotonic() - self.phase_start if self.phase_start is not None else 0.0
+        return self._detector.check(self.phase, since, s.voltage, s.current, s.gauge, self._gauge_invalid)
 
     def _charge_done(self, s: CycleSample) -> str | None:
         """充電を終える理由（まだなら None）"""
@@ -430,15 +467,18 @@ class CycleSession:
                 return "done"
             return "skip"
         try:
-            gauge = self.arduino.read_gauge()
-            self._gauge_invalid = 0
-        except GaugeError as e:
-            gauge = None
-            self._gauge_invalid += 1
-            log.warning("BQ27426 を読めません（%d 回連続）: %s", self._gauge_invalid, e)
-            if self._gauge_invalid == 3:
-                self._status("BQ27426 を読めません。配線を確認してください（記録は続けます）")
+            try:
+                gauge = self.arduino.read_gauge()
+                self._gauge_invalid = 0
+            except GaugeError as e:
+                gauge = None
+                self._gauge_invalid += 1
+                log.warning("BQ27426 を読めません（%d 回連続）: %s", self._gauge_invalid, e)
+                if self._gauge_invalid == 1:
+                    self._status("BQ27426 を読めません。配線を確認してください（続くと異常として止めます）")
+            self._charge_on = self.arduino.charge_state()
         except ArduinoError as e:
+            self._charge_on = None
             log.warning("Arduino との通信エラー: %s", e)
             outcome = self._reconnect_arduino()
             if outcome != "ok":
@@ -532,6 +572,8 @@ class CycleSession:
                              stopped_by_user=by_user, records=self.records)
         if error:
             result.messages.append(error)
+        if reason == END_REASON_ANOMALY:
+            result.anomaly = error
         if not load_off_ok:
             result.messages.append("負荷 OFF を送信できませんでした。SDL 本体で負荷を OFF にしてください")
         if not charge_off_ok:
@@ -599,6 +641,7 @@ def info_rows(session: CycleSession, result: CycleResult) -> list[list[str]]:
         ["開始日時", recorder.format_datetime(session.start_time)],
         ["終了日時", recorder.format_datetime(session._end_time or datetime.now())],
         ["終了理由", result.end_reason],
+        ["異常", result.anomaly or ""],
         ["型番", c.model or ""],
         ["番号", c.number or ""],
         ["放電電流[A]", f"{c.current:.3f}"],
@@ -608,6 +651,8 @@ def info_rows(session: CycleSession, result: CycleResult) -> list[list[str]]:
         ["充電上限[h]", f"{c.charge_max_h:g}"],
         ["サイクル数", str(c.cycles)],
         ["最後に充電", "する" if c.final_charge else "しない"],
+        ["異常検知 電圧上限[V]", f"{c.max_voltage:.2f}"],
+        ["異常検知 温度上限[℃]", f"{c.max_temp:g}"],
         ["取得周期[s]", recorder.format_interval(c.interval)],
         ["機器", session.sdl.idn],
         ["Arduino", session.arduino.idn],

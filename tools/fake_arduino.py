@@ -36,6 +36,8 @@ class FakeArduino:
         self.charge_enabled = False
         self.terminated = False       # 充電が終止電流で止まった（給電を OFF→ON にするまで止まったまま）
         self.gauge_ok = True          # False にすると READ? に ERR を返す（BQ27426 の配線不良の模擬）
+        self.stuck_charge = False     # True にすると給電を止めても充電電流が流れる（EN が効かない故障の模擬）
+        self.temperature_c = 25.0     # BQ27426 の温度 [℃]
         self.silent = False
         self.commands: list[str] = []
         self._lock = threading.Lock()
@@ -52,10 +54,10 @@ class FakeArduino:
 
     def _charge_current(self) -> float:
         """いまの充電電流 [mA]（給電 OFF・充電終了なら 0）"""
-        if not self.charge_enabled or self.terminated:
+        if not (self.charge_enabled or self.stuck_charge) or self.terminated:
             return 0.0
         soc = self.soc
-        if soc < self.cv_soc:
+        if soc < self.cv_soc or self.cv_soc >= 1.0:
             return self.charge_ma
         return self.charge_ma * max(1.0 - soc, 0.0) / (1.0 - self.cv_soc)
 
@@ -83,7 +85,7 @@ class FakeArduino:
             remaining = s.remaining_mah
             full = s.capacity_mah
         return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},"
-                f"RM={round(remaining)},FCC={round(full)},T=2981")
+                f"RM={round(remaining)},FCC={round(full)},T={round((self.temperature_c + 273.15) * 10)}")
 
     # ---- 命令 ----
     def handle(self, line: str) -> str:

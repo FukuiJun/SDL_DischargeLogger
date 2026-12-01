@@ -327,3 +327,204 @@ def test_cycle_gui_interval_presets(cycle_app, app_dir):
     app.interval_segment.radios[3].invoke()
     app._remember_settings()
     assert app.settings.interval == 10.0
+
+
+# ---- 異常検知 ----
+from anomaly import AnomalyDetector, AnomalyLimits  # noqa: E402
+from arduino_client import GaugeReading  # noqa: E402
+
+FAST = AnomalyLimits(max_voltage=4.30, max_temp=50.0, consecutive=3, grace_s=0.3, gauge_lost=5)
+
+
+def g(ma=0.0, v=3.8, temp=25.0):
+    return GaugeReading(voltage=v, current_ma=ma, soc=50, remaining=1500, full=3000, temperature=temp)
+
+
+def test_anomaly_detector_rules():
+    d = AnomalyDetector(AnomalyLimits(), discharge_current=1.0)
+    # 放電中：ゲージ −1000 mA と SDL 1 A は一致（異常なし）。給電が止まらず +600 mA 足されると異常（3 回続けて）
+    assert d.check("放電", 20, 3.7, 1.0, g(-1000), 0) is None
+    assert [d.check("放電", 20, 3.7, 1.0, g(-400), 0) for _ in range(3)][-1].startswith("給電を止めているのに充電電流")
+    # 1 回だけの外れ値では止めない（連続 3 回）
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert d.check("放電", 20, 3.7, 1.0, g(-400), 0) is None
+    assert d.check("放電", 20, 3.7, 1.0, g(-1000), 0) is None
+    assert d.check("放電", 20, 3.7, 1.0, g(-400), 0) is None
+    # 切り替え直後（10 秒未満）は電流を見ない
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert all(d.check("放電", 5, 3.7, 1.0, g(-400), 0) is None for _ in range(5))
+    # 充電中：負荷 OFF なのに SDL に電流、または BQ27426 が放電を示す
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("充電", 20, 3.9, 0.1, g(500), 0) for _ in range(3)][-1].startswith("負荷を OFF にしているのに放電電流")
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("充電", 20, 3.9, 0.0, g(-200), 0) for _ in range(3)][-1].startswith("負荷を OFF にしているのに電池から放電")
+    assert AnomalyDetector(AnomalyLimits(), 1.0).check("充電", 20, 3.9, 0.0, g(-3), 0) is None  # 自己消費程度は許す
+    # 電圧・温度の上限（切り替え直後でも見る）
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("充電", 0, 4.35, 0.0, g(10, v=4.2), 0) for _ in range(3)][-1].startswith("電圧が上限 4.30 V")
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("放電", 0, 3.7, 1.0, g(-1000, temp=55), 0) for _ in range(3)][-1].startswith("BQ27426 の温度が上限 50")
+    # BQ27426 との通信の途絶（5 回）
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert d.check("充電", 0, 3.9, 0.0, None, 4) is None
+    assert "通信が途絶えました" in d.check("充電", 0, 3.9, 0.0, None, 5)
+
+
+def run_until_finished(s, timeout=30):
+    end = time.monotonic() + timeout
+    while not s.finished and time.monotonic() < end:
+        time.sleep(0.02)
+    return s.wait(5)
+
+
+def test_anomaly_charge_current_after_charge_off(bench, tmp_path):
+    """放電中に給電が止まらない（EN が効かない）→ 異常停止。負荷 OFF・給電 OFF にして CSV に異常の内容"""
+    fake, ard = bench
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=10, charge_done_s=0.2), anomaly_limits=FAST)
+    s.start()
+    end = time.monotonic() + 30
+    while s.phase != "放電" and time.monotonic() < end:
+        time.sleep(0.02)
+    ard.cv_soc, ard.term_ma = 1.0, 0.0  # 満充電に近くても 1000 mA 流れ続ける
+    ard.stuck_charge = True
+    ard.terminated = False
+    r = run_until_finished(s)
+    assert r.end_reason == "異常停止" and r.anomaly.startswith("給電を止めているのに充電電流が流れています")
+    assert not fake.load_on and not ard.charge_enabled and fake.von == 0.0
+    d = {row[0]: row[1:] for row in read_csv(r.csv_path) if row}
+    assert d["終了理由"] == ["異常停止"] and d["異常"][0].startswith("給電を止めているのに")
+    assert any(line.startswith("異常: 給電を止めているのに") for line in s.title_lines())
+
+
+def test_anomaly_load_current_while_charging(bench, tmp_path):
+    """充電中（負荷 OFF）なのに電流が流れる → 異常停止"""
+    fake, ard = bench
+    ard.term_ma = 0
+    ard.charge_ma = 1.0
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0, charge_done_s=100), anomaly_limits=FAST)
+    s.start()
+    fake.leak_current = 0.2
+    r = run_until_finished(s)
+    assert r.end_reason == "異常停止" and r.anomaly.startswith("負荷を OFF にしているのに放電電流が流れています")
+
+
+def test_anomaly_gauge_lost(bench, tmp_path):
+    """BQ27426 を読めない状態が 5 回続く → 異常停止（その前に 1 回目でお知らせ）"""
+    fake, ard = bench
+    ard.term_ma = 0
+    ard.charge_ma = 1.0
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0), anomaly_limits=FAST)
+    s.start()
+    ard.gauge_ok = False
+    r = run_until_finished(s)
+    assert r.end_reason == "異常停止" and "通信が途絶えました" in r.anomaly
+    assert not ard.charge_enabled
+
+
+def test_anomaly_over_voltage_and_temperature(bench, tmp_path):
+    fake, ard = bench
+    ard.term_ma = 0
+    ard.charge_ma = 1.0
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0), anomaly_limits=FAST)
+    s.start()
+    fake.voltage_override = 4.5
+    r = run_until_finished(s)
+    assert r.end_reason == "異常停止" and r.anomaly.startswith("電圧が上限 4.30 V を超えました")
+    fake.voltage_override = None
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0), anomaly_limits=FAST)
+    s.start()
+    ard.temperature_c = 60.0
+    r = run_until_finished(s)
+    assert r.end_reason == "異常停止" and r.anomaly.startswith("BQ27426 の温度が上限 50 ℃ を超えました")
+
+
+def test_arduino_reset_is_recovered_once(bench, tmp_path):
+    """充電中に Arduino の給電が OFF に戻っても（再起動など）、1 回目は指示し直して続ける"""
+    fake, ard = bench
+    ard.term_ma = 0
+    ard.charge_ma = 1.0
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0), anomaly_limits=FAST)
+    s.start()
+    time.sleep(0.3)
+    ard.charge_enabled = False
+    time.sleep(0.6)
+    assert s.running and ard.charge_enabled  # 指示し直した
+    s.request_stop()
+    assert s.wait(10).end_reason == "手動停止"
+
+
+@needs_display
+def test_cycle_gui_anomaly_stop_is_shown(cycle_app, bench, tmp_path):
+    """BQ27426 との通信が途絶えたら異常停止：液晶に「異常停止」、エラーのダイアログ、警告の音"""
+    import cycle_gui
+
+    fake, ard = bench
+    ard.term_ma = 0
+    ard.charge_ma = 1.0
+    app = cycle_app
+    alarms = []
+    app_notify = cycle_gui.notify
+    orig = app_notify.start_alarm
+    app_notify.start_alarm = lambda kind: alarms.append(kind) or orig(kind)
+    try:
+        app.host_var.set("127.0.0.1")
+        app.port_var.set(str(fake.port))
+        app.ard_port_var.set(ard.url)
+        app.folder_var.set(str(tmp_path))
+        app.on_connect_sdl()
+        app.on_connect_arduino()
+        assert pump(app.root, lambda: app.ready)
+        app.done_ma_var.set("0")
+        app.onoff_btn.invoke()
+        assert pump(app.root, lambda: app.state == "running")
+        ard.gauge_ok = False
+        assert pump(app.root, lambda: app.state == "done", timeout=30)
+        assert app.state_label["text"] == "● 異常停止（負荷 OFF・給電停止）"
+        assert "異常を検知して止めました" in app.message_var.get()
+        assert any(name == "showerror" and "通信が途絶えました" in args[1] for name, args in app.dialogs)
+        assert alarms and alarms[-1] == app_notify.ALERT
+        assert not ard.charge_enabled and not fake.load_on
+    finally:
+        app_notify.start_alarm = orig
+
+
+@needs_display
+def test_cycle_gui_idle_watch(cycle_app, bench):
+    """試験していないときも、負荷 OFF なのに放電電流が流れたら知らせる"""
+    fake, ard = bench
+    app = cycle_app
+    app.sound_var.set(False)
+    app.host_var.set("127.0.0.1")
+    app.port_var.set(str(fake.port))
+    app.ard_port_var.set(ard.url)
+    app.on_connect_sdl()
+    app.on_connect_arduino()
+    assert pump(app.root, lambda: app.ready)
+    fake.leak_current = 0.1
+    assert pump(app.root, lambda: app._idle_alert is not None, timeout=10)
+    assert "待機中（負荷 OFF）なのに放電電流が流れています" in app.message_var.get()
+    fake.leak_current = 0.0
+    assert pump(app.root, lambda: app._idle_alert is None, timeout=10)
+
+
+@needs_display
+def test_cycle_gui_limits_input(cycle_app, app_dir):
+    import cycle_gui
+
+    app = cycle_app
+    assert (app.max_v_var.get(), app.max_t_var.get()) == ("4.30", "50")
+    c = app.read_conditions()
+    assert (c.max_voltage, c.max_temp) == (4.30, 50.0)
+    app.max_v_var.set("3.000")
+    app.cutoff_var.set("3.000")
+    with pytest.raises(cycle_gui.InputError, match="終止電圧より高く"):
+        app.read_conditions()
+    app.max_v_var.set("4.25")
+    app.max_t_var.set("45")
+    app._remember_settings()
+    assert (app.settings.max_voltage, app.settings.max_temp) == (4.25, 45.0)

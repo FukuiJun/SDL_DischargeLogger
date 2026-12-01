@@ -84,6 +84,7 @@ class FakeSDL:
         self.von = 0.0          # Von（この電圧より下では電流を流さない）
         self.von_latch = True   # Von Latch。OFF なら電圧が Von を下回ると電流を止める
         self.von_supported = True  # False にすると Von のコマンドに応じない（実機で使えない場合の模擬）
+        self.leak_current = 0.0    # 負荷 OFF でも流れる電流 [A]（負荷が切れない故障の模擬）
         # 異常の模擬
         self.voltage_override: float | None = None  # 電圧の応答を固定する
         self.garbage = False  # MEAS に数値でない応答を返す
@@ -193,12 +194,14 @@ class FakeSDL:
         now = time.monotonic()
         dt = (now - self._last) * self.speed
         self._last = now
-        if self.load_on and self.function in ("CURR", "POW"):
+        if (self.load_on and self.function in ("CURR", "POW")) or (not self.load_on and self.leak_current):
             self.remaining_mah = max(0.0, self.remaining_mah - self._actual_current() * dt / 3.6)
 
     def _actual_current(self) -> float:
         v = ocv(self.remaining_mah / self.capacity_mah)
-        if not self.load_on or v < 1.0:
+        if not self.load_on:
+            return self.leak_current
+        if v < 1.0:
             return 0.0
         current = self.set_current
         if self.function == "POW":
