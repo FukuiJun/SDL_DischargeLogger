@@ -1,7 +1,7 @@
 # SDL放電ロガー
 
 Siglent 電子負荷 **SDL1020X-E** を LAN（TCP ソケット）で操作して、リチウムイオン電池の放電試験（CC: 定電流 / CP: 定電力）を記録する Windows 用アプリです（実行ファイル・ウィンドウの名前は `SDL_DischargeLogger`）。
-Arduino で充電を切り替えて充電 → 放電 をくり返す **SDL_CycleLogger** も同じ zip に入っています（[SDL_CycleLogger](#sdl_cyclelogger充放電サイクル試験)）。
+Arduino で充電を切り替えて充電 → 放電 をくり返す **SDL_CycleLogger** も同じリリースで配布しています（zip は別）（[SDL_CycleLogger](#sdl_cyclelogger充放電サイクル試験)）。
 
 - 電圧・電流・電力を一定周期で取得してグラフにリアルタイム表示
 - 放電容量（mAh）・電力量（Wh）を積算
@@ -17,7 +17,7 @@ Arduino で充電を切り替えて充電 → 放電 をくり返す **SDL_Cycle
 ## 導入
 
 zip を展開してできる `SDL_DischargeLogger` フォルダを、**フォルダごと** 好きな場所（例：`C:\Tools\`）に置き、
-中の `SDL_DischargeLogger.exe` をダブルクリックで起動します。同じ zip の `SDL_CycleLogger` フォルダは、
+中の `SDL_DischargeLogger.exe` をダブルクリックで起動します。`SDL_CycleLogger-v<版>.zip`（展開すると `SDL_CycleLogger` フォルダ）は、
 Arduino で充電を切り替える充放電サイクル試験のアプリです（下の「SDL_CycleLogger」）。Python や NI-VISA などのドライバのインストールは不要です。
 
 - フォルダの中には `SDL_DischargeLogger.exe` と `_internal` フォルダ（動作に必要なファイル）があります。
@@ -237,7 +237,7 @@ PC のフリーズ・電源断ではソフトから負荷を止められませ�
 
 ## SDL_CycleLogger（充放電サイクル試験）
 
-同じ zip に入っている 2 つ目のアプリです。Arduino で **BQ51013B のワイヤレス給電（充電）を ON/OFF** し、
+同じリリースの `SDL_CycleLogger-v<版>.zip` で配布している 2 つ目のアプリです。Arduino で **BQ51013B のワイヤレス給電（充電）を ON/OFF** し、
 **SDL1020X-E で放電** して、充電 → 放電 をくり返します。燃料ゲージ **BQ27426** の値（電圧・電流・SOC・残容量・満充電容量・温度）も
 同じ PC の時刻で一緒に記録します（BQ27426 の評価向け）。
 
@@ -419,5 +419,5 @@ exe が Artifacts に保存されます。
 1. `src/main.py` の `VERSION` を新しいバージョン（例 `1.1.0`）にしてコミット・push
 2. GitHub の **Actions** →「Build SDL_DischargeLogger.exe」→ **Run workflow** で、`release_version` に同じバージョンを入れて実行
    （または `v1.1.0` のタグを push）
-3. ビルド・テスト・起動確認が通ると、Releases に `SDL_DischargeLogger-v1.1.0.zip`（`SDL_DischargeLogger` と `SDL_CycleLogger` の 2 フォルダ）が載ります
+3. ビルド・テスト・起動確認が通ると、Releases に `SDL_DischargeLogger-v1.1.0.zip` と `SDL_CycleLogger-v1.1.0.zip`（アプリごとの zip）が載ります
    （タグと `VERSION` が一致しないときは失敗します）

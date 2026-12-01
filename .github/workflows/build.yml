@@ -165,12 +165,18 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: SDL_DischargeLogger
-          path: out/
+          path: out/SDL_DischargeLogger/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SDL_CycleLogger
+          path: out/SDL_CycleLogger/
           if-no-files-found: error
 
       # リリースするときだけ（タグ vX.Y.Z のプッシュ／Run workflow でバージョン指定）：
-      # Releases に SDL_DischargeLogger-vX.Y.Z.zip（展開すると SDL_DischargeLogger と SDL_CycleLogger の 2 フォルダ。
-      # それぞれ中に exe・_internal・README.md。SDL_CycleLogger には Arduino のスケッチ BQCycler も）を載せる
+      # Releases に SDL_DischargeLogger-vX.Y.Z.zip と SDL_CycleLogger-vX.Y.Z.zip を載せる（アプリごとに別の zip。
+      # 展開するとそれぞれのフォルダ。中に exe・_internal・README.md。SDL_CycleLogger には Arduino のスケッチ BQCycler も）
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_version != '')
         shell: pwsh
@@ -190,16 +196,20 @@ jobs:
             throw "タグ $tag と src\main.py の VERSION ($version) が一致しません。タグは v$version にしてください（VERSION を変える場合は先にコミット）"
           }
           $zip = "SDL_DischargeLogger-$tag.zip"
-          Compress-Archive -Path out\SDL_DischargeLogger, out\SDL_CycleLogger -DestinationPath $zip
+          $cycleZip = "SDL_CycleLogger-$tag.zip"
+          Compress-Archive -Path out\SDL_DischargeLogger -DestinationPath $zip
+          Compress-Archive -Path out\SDL_CycleLogger -DestinationPath $cycleZip
           $notes = @"
           ## ダウンロードと導入
-          1. 下の **$zip** をダウンロード（「Source code」はソースコードで、exe は入っていません）
-          2. zip を右クリック →「すべて展開」すると **SDL_DischargeLogger** と **SDL_CycleLogger** の 2 つのフォルダができます
-          3. フォルダごと好きな場所に置き、中の **SDL_DischargeLogger.exe**（放電の記録）または
-             **SDL_CycleLogger.exe**（Arduino で充電を切り替える充放電サイクル試験）をダブルクリック
+          使うアプリの zip をダウンロードしてください（「Source code」はソースコードで、exe は入っていません）。
+          - **$zip** … SDL_DischargeLogger（放電の記録）
+          - **$cycleZip** … SDL_CycleLogger（Arduino で充電を切り替える充放電サイクル試験。Arduino のスケッチ BQCycler 入り）
+
+          1. zip を右クリック →「すべて展開」すると、アプリの名前のフォルダができます
+          2. フォルダごと好きな場所に置き、中の exe（**SDL_DischargeLogger.exe** または **SDL_CycleLogger.exe**）をダブルクリック
              （Python・NI-VISA などのインストールは不要。exe だけを取り出しても動きません。同じフォルダの _internal が必要です）
-          4. 設定ファイル・ログ・保存先の初期値は exe と同じフォルダです。書き込めるフォルダ（C:\Program Files 以外）に置いてください
-          5. v1.0.8 以前（exe 1 つの形）から移る場合は、前の exe の隣の sdl_logger_settings.json を新しいフォルダにコピーすると設定を引き継げます
+          3. 設定ファイル・ログ・保存先の初期値は exe と同じフォルダです。書き込めるフォルダ（C:\Program Files 以外）に置いてください
+          4. v1.0.8 以前（exe 1 つの形）から移る場合は、前の exe の隣の sdl_logger_settings.json を新しいフォルダにコピーすると設定を引き継げます
 
           PC と SDL1020X-E の LAN 設定・使い方は同梱の README.md を参照してください。
           SDL_CycleLogger で使う Arduino（Uno R4 WiFi）のスケッチは SDL_CycleLogger\BQCycler フォルダにあります。
@@ -212,13 +222,13 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             # 既にリリースがある場合（画面から先に作った等）は添付だけ行う
-            gh release upload $tag $zip --clobber
+            gh release upload $tag $zip $cycleZip --clobber
             gh release edit $tag --title "SDL_DischargeLogger $tag"
           } elseif ($env:EVENT_NAME -eq "workflow_dispatch") {
             # タグが無ければ、このビルドのコミットにタグを付けてリリースを作る
-            gh release create $tag $zip --title "SDL_DischargeLogger $tag" --notes $notes --target $env:GITHUB_SHA
+            gh release create $tag $zip $cycleZip --title "SDL_DischargeLogger $tag" --notes $notes --target $env:GITHUB_SHA
           } else {
-            gh release create $tag $zip --title "SDL_DischargeLogger $tag" --notes $notes --verify-tag
+            gh release create $tag $zip $cycleZip --title "SDL_DischargeLogger $tag" --notes $notes --verify-tag
           }
           if ($LASTEXITCODE -ne 0) { throw "リリースの作成・添付に失敗しました" }
           Write-Host "Release: https://github.com/${{ github.repository }}/releases/tag/$tag"
