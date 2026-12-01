@@ -1,6 +1,7 @@
 # SDL放電ロガー
 
 Siglent 電子負荷 **SDL1020X-E** を LAN（TCP ソケット）で操作して、リチウムイオン電池の放電試験（CC: 定電流 / CP: 定電力）を記録する Windows 用アプリです（実行ファイル・ウィンドウの名前は `SDL_DischargeLogger`）。
+Arduino で充電を切り替えて充電 → 放電 をくり返す **SDL_CycleLogger** も同じ zip に入っています（[SDL_CycleLogger](#sdl_cyclelogger充放電サイクル試験)）。
 
 - 電圧・電流・電力を一定周期で取得してグラフにリアルタイム表示
 - 放電容量（mAh）・電力量（Wh）を積算
@@ -16,7 +17,8 @@ Siglent 電子負荷 **SDL1020X-E** を LAN（TCP ソケット）で操作して
 ## 導入
 
 zip を展開してできる `SDL_DischargeLogger` フォルダを、**フォルダごと** 好きな場所（例：`C:\Tools\`）に置き、
-中の `SDL_DischargeLogger.exe` をダブルクリックで起動します。Python や NI-VISA などのドライバのインストールは不要です。
+中の `SDL_DischargeLogger.exe` をダブルクリックで起動します。同じ zip の `SDL_CycleLogger` フォルダは、
+Arduino で充電を切り替える充放電サイクル試験のアプリです（下の「SDL_CycleLogger」）。Python や NI-VISA などのドライバのインストールは不要です。
 
 - フォルダの中には `SDL_DischargeLogger.exe` と `_internal` フォルダ（動作に必要なファイル）があります。
   **exe だけを取り出しても動きません。** デスクトップから起動したいときは、exe のショートカットを作ってください。
@@ -233,6 +235,66 @@ CSV の例:
 
 PC のフリーズ・電源断ではソフトから負荷を止められません。長時間の無人試験では、SDL 本体側の保護設定の併用も検討してください（SPEC Q-01）。
 
+## SDL_CycleLogger（充放電サイクル試験）
+
+同じ zip に入っている 2 つ目のアプリです。Arduino で **BQ51013B のワイヤレス給電（充電）を ON/OFF** し、
+**SDL1020X-E で放電** して、充電 → 放電 をくり返します。燃料ゲージ **BQ27426** の値（電圧・電流・SOC・残容量・満充電容量・温度）も
+同じ PC の時刻で一緒に記録します（BQ27426 の評価向け）。
+
+```
+SDL1020X-E ──LAN── PC ──USB── Arduino Uno R4 WiFi ──EN1/EN2── BQ51013B（ワイヤレス受電）─ BQ25616（充電）
+     │                                      └──Qwiic（I2C 3.3V）── BQ27426（燃料ゲージ）
+     └──────────────── 電池（回路）
+```
+
+### 準備
+1. Arduino IDE で `SDL_CycleLogger\BQCycler\BQCycler.ino`（リポジトリでは `arduino/BQCycler/`）を Uno R4 WiFi に書き込む
+2. 配線
+   - Arduino の **D7** ─[1kΩ]─ 2N3904 のベース。コレクタは EN1・EN2（2 本まとめて 3.3V へ 10kΩ でプルアップ）、エミッタは GND（BQ51013B の PGND と共通）
+   - BQ27426 の SDA・SCL・GND を Arduino の **Qwiic コネクタ**（3.3V の I2C）へ
+   - **プルアップの 3.3V と Arduino の電源は PC の USB から取る**（BQ51013B の出力から取らない。また、Arduino の電源が落ちると EN が LOW に戻り、放電中でも給電が再開します）
+3. `SDL_CycleLogger.exe` を起動し、SDL の IP と Arduino の COM ポートを選んでそれぞれ［接続］
+
+| D7 | 2N3904 | EN1/EN2 | BQ51013B |
+|---|---|---|---|
+| HIGH（`CHG ON`） | ON | LOW | 給電する（充電） |
+| LOW（`CHG OFF`、起動直後） | OFF | HIGH | 給電を止める（EPT 0x01） |
+
+### 動き（1 サイクル = 充電 → 放電）
+1. **充電**：負荷 OFF のまま給電 ON。次のどちらかで充電完了として給電 OFF
+   - BQ27426 の平均電流が「充電完了」の **mA 以下** の状態が **秒数** 続く（初期値 10 mA・60 秒）
+   - 充電を始めてから「充電上限」の **時間** がたつ（初期値 2 時間）
+2. **放電**：SDL の CC で放電。終止電圧以下が 3 回続いたら負荷 OFF（Von = 終止電圧 − 0.1 V の安全策は SDL_DischargeLogger と同じ）
+3. 「サイクル数」くり返したら終了。☑「最後に充電して終える」なら、最後にもう一度充電してから終わります
+4. ［ON/OFF］で途中で止めると、負荷 OFF・給電 OFF にして、ここまでのデータを保存します（終了理由「手動停止」）
+
+- 液晶の上段は SDL の電圧・電流・電力、下段は BQ27426 の電流（充電 +、放電 −）・SOC・経過時間です
+- グラフの上段は電圧（黄: SDL、白: BQ27426）、下段は BQ27426 の電流 [mA]、縦の点線は充電と放電を切り替えた時刻です
+- BQ27426 を読めないあいだも記録は続けます（その列は空欄。3 回続くとメッセージ）。SDL・Arduino との通信が切れたら 10 回まで再接続を試みます
+
+### 出力されるファイル
+フォルダとファイルの名前は `<日付>_<時刻>_SDL_<放電電流>mA_<終止電圧>mV[_<メーカー>]_サイクル`（ファイル名だけ末尾に `_no<番号>`）です。
+CSV は 1 本で、試験情報・備考のあとに **サイクル結果**（サイクルごとの 充電時間・充電完了の理由（電流 / 時間 / 中断）・充電量[mAh]（BQ27426 の電流から）・
+放電時間・放電容量[mAh]・電力量[Wh]（SDL から）・放電後 SOC・満充電容量）、そのあとに測定データが続きます。
+
+```
+日時,経過時間[s],サイクル,区間,電圧[V],電流[A],電力[W],放電容量[mAh],電力量[Wh],ゲージ電圧[V],ゲージ電流[mA],SOC[%],残容量[mAh],満充電容量[mAh],温度[℃]
+2026/12/01 14:30:05.120,0.000,1,充電,3.82049,0.0000,0.0000,0.000,0.0000,3.870,1000,50,1500,3000,25.0
+```
+
+放電容量・電力量はそのサイクルの放電の区間で数えます（サイクルごとに 0 から）。
+
+### Arduino との通信（USB シリアル 115200bps、1 行ずつ）
+| PC → Arduino | 応答 |
+|---|---|
+| `*IDN?` | `BQCYCLER,1.0` |
+| `CHG ON` / `CHG OFF` | `OK`（給電の許可／停止） |
+| `CHG?` | `ON` / `OFF` |
+| `READ?` | `V=4061,I=512,SOC=85,RM=1800,FCC=2100,T=2981`（mV・mA・%・mAh・mAh・0.1K。読めないときは `ERR I2C`） |
+
+**注意**：BQ27426 の I2C を 3.3V につなぐ前提です。SDA・SCL の許容電圧、EN1・EN2 の絶対最大定格、BQ25616 の BATFET の許容電流はデータシートで確認してください。
+電子負荷をつなぐ位置は、BQ27426 のセンス抵抗を電流が通る位置にしてください（電池寄りにつなぐとゲージが放電を検知しません）。
+
 ---
 
 ## 開発
@@ -249,11 +311,14 @@ py -3.12 -m pytest            :: 自動テスト
 
 ```bat
 py -3.12 tools\fake_sdl.py --speed 120
+py -3.12 tools\fake_arduino.py --speed 120     :: SDL_CycleLogger 用（SDL と Arduino のシミュレータを一緒に起動）
 ```
 
 127.0.0.1:5025 で SDL のふりをする TCP サーバが起動します。アプリの IP を `127.0.0.1` にして接続してください。
 `--speed 120` は時間を 120 倍速で進めます（3000mAh を 1A で放電すると約 1.5 分で終止電圧に達します）。
 `--capacity`（mAh）、`--soc`（開始時の充電状態 0〜1）、`--noise`（電圧ノイズ V）も指定できます。
+`fake_arduino.py` は 127.0.0.1:5025 に SDL、127.0.0.1:5026 に Arduino のシミュレータを起動し、同じ電池を充電・放電します。
+SDL_CycleLogger の Arduino の COM ポートに `socket://127.0.0.1:5026` と入れて接続してください。
 
 ### CLI（GUI なし）
 
@@ -281,10 +346,18 @@ py -3.12 src\cli.py --host 127.0.0.1 --current 0.4 --cutoff 3.0 --series 4 --rat
 │   ├─ settings.py     設定ファイル
 │   ├─ applog.py       ログ（1MB × 3 世代でローテーション）
 │   ├─ paths.py        ファイルの置き場所
-│   └─ cli.py          CLI
+│   ├─ cli.py          CLI
+│   ├─ cycle_main.py   SDL_CycleLogger のエントリポイント（GUI）
+│   ├─ cycle_gui.py    SDL_CycleLogger の画面（部品は gui.py と共通）
+│   ├─ cycle_session.py 充電 → 放電 のサイクル試験の進行・保存
+│   ├─ cycle_plotting.py SDL_CycleLogger のグラフ（BQ27426 の電圧・電流を足す）
+│   ├─ cycle_settings.py SDL_CycleLogger の設定ファイル（sdl_cycle_settings.json）
+│   └─ arduino_client.py Arduino との通信（pyserial）
+├─ arduino/BQCycler/  Arduino Uno R4 WiFi のスケッチ（給電 ON/OFF・BQ27426 の読み出し）
 ├─ assets/            アイコン（icon.svg が元の図。app.ico・icon_*.png は tools/make_icon.py で作る）
 ├─ docs/design/       画面デザイン仕様（DESIGN.md・参照画像・見本 HTML）
 ├─ tools/fake_sdl.py   SDL シミュレータ
+├─ tools/fake_arduino.py Arduino（BQCycler）シミュレータ（SDL シミュレータと電池を共有）
 ├─ tools/make_icon.py  アイコンの ico・PNG を作る
 ├─ tests/              自動テスト（pytest）
 ├─ build.bat           exe を作るスクリプト
@@ -313,7 +386,8 @@ py -3.12 src\cli.py --host 127.0.0.1 --current 0.4 --cutoff 3.0 --series 4 --rat
 ## ビルド（exe の作成）
 
 Windows 11 で `build.bat` をダブルクリックします（Python 3.12 が必要）。
-パッケージのインストール → テスト → PyInstaller の順に実行し、`dist\SDL_DischargeLogger\`（`SDL_DischargeLogger.exe` と `_internal`）ができます。
+パッケージのインストール → テスト → PyInstaller の順に実行し、`dist\SDL_DischargeLogger\`（`SDL_DischargeLogger.exe` と `_internal`）と
+`dist\SDL_CycleLogger\`（`SDL_CycleLogger.exe` と `_internal`）ができます。
 配布するときはこのフォルダごと渡します。
 
 GitHub に push すると、GitHub Actions（Windows）でも同じビルドと起動確認（起動時間の測定）が行われ、
@@ -324,5 +398,5 @@ exe が Artifacts に保存されます。
 1. `src/main.py` の `VERSION` を新しいバージョン（例 `1.1.0`）にしてコミット・push
 2. GitHub の **Actions** →「Build SDL_DischargeLogger.exe」→ **Run workflow** で、`release_version` に同じバージョンを入れて実行
    （または `v1.1.0` のタグを push）
-3. ビルド・テスト・起動確認が通ると、Releases に `SDL_DischargeLogger-v1.1.0.zip` が載ります
+3. ビルド・テスト・起動確認が通ると、Releases に `SDL_DischargeLogger-v1.1.0.zip`（`SDL_DischargeLogger` と `SDL_CycleLogger` の 2 フォルダ）が載ります
    （タグと `VERSION` が一致しないときは失敗します）

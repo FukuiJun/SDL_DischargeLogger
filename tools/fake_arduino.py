@@ -1,0 +1,198 @@
+"""Arduino（BQCycler スケッチ）のシミュレータ（TCP サーバ）
+
+実機なしで SDL_CycleLogger の動作確認・自動テストをするためのもの。アプリのポートに
+"socket://127.0.0.1:<ポート>" を入れて接続する。SDL シミュレータ（fake_sdl.FakeSDL）を渡すと同じ電池を共有し、
+給電 ON で電池が充電され（定電流 → 満充電が近づくと電流が減る → 終止電流で止まる）、
+BQ27426 の電流は 充電電流 − SDL の放電電流 になる。
+
+    python tools/fake_arduino.py                 # 127.0.0.1:5026、SDL シミュレータ（127.0.0.1:5025）も一緒に起動
+    python tools/fake_arduino.py --speed 120     # 時間を 120 倍速で進める
+"""
+
+from __future__ import annotations
+
+import argparse
+import socket
+import threading
+import time
+
+from fake_sdl import FakeSDL, ocv
+
+IDN = "BQCYCLER,1.0"
+
+
+class FakeArduino:
+    def __init__(self, host: str = "127.0.0.1", port: int = 5026, *, sdl: FakeSDL | None = None,
+                 charge_ma: float = 1000.0, term_ma: float = 20.0, cv_soc: float = 0.85, resistance: float = 0.05,
+                 standby_ma: float = 0.0):
+        self.host = host
+        self.port = port
+        self.sdl = sdl or FakeSDL(port=0)
+        self.charge_ma = charge_ma    # 定電流で充電する電流
+        self.term_ma = term_ma        # この電流まで下がったら充電を止める（BQ25616 の終止電流）
+        self.cv_soc = cv_soc          # この SOC から電流が減り始める（定電圧の区間）
+        self.resistance = resistance
+        self.standby_ma = standby_ma  # 回路の自己消費（BQ27426 から見て放電の向き）
+        self.charge_enabled = False
+        self.terminated = False       # 充電が終止電流で止まった（給電を OFF→ON にするまで止まったまま）
+        self.gauge_ok = True          # False にすると READ? に ERR を返す（BQ27426 の配線不良の模擬）
+        self.silent = False
+        self.commands: list[str] = []
+        self._lock = threading.Lock()
+        self._last = time.monotonic()
+        self._server: socket.socket | None = None
+        self._clients: list[socket.socket] = []
+        self._running = False
+
+    # ---- 電池 ----
+    @property
+    def soc(self) -> float:
+        s = self.sdl
+        return s.remaining_mah / s.capacity_mah
+
+    def _charge_current(self) -> float:
+        """いまの充電電流 [mA]（給電 OFF・充電終了なら 0）"""
+        if not self.charge_enabled or self.terminated:
+            return 0.0
+        soc = self.soc
+        if soc < self.cv_soc:
+            return self.charge_ma
+        return self.charge_ma * max(1.0 - soc, 0.0) / (1.0 - self.cv_soc)
+
+    def _advance(self) -> None:
+        s = self.sdl
+        with s._lock:
+            s._advance()
+            now = time.monotonic()
+            dt = (now - self._last) * s.speed
+            self._last = now
+            i = self._charge_current()
+            if i and i < self.term_ma:
+                self.terminated = True
+                i = 0.0
+            s.remaining_mah = min(s.capacity_mah, s.remaining_mah + (i - self.standby_ma) * dt / 3600)
+
+    def reading(self) -> str:
+        self._advance()
+        s = self.sdl
+        with s._lock:
+            load_ma = s._actual_current() * 1000
+            charge = self._charge_current()
+            current = charge - load_ma - self.standby_ma
+            voltage = ocv(self.soc) + current / 1000 * self.resistance
+            remaining = s.remaining_mah
+            full = s.capacity_mah
+        return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},"
+                f"RM={round(remaining)},FCC={round(full)},T=2981")
+
+    # ---- 命令 ----
+    def handle(self, line: str) -> str:
+        cmd = line.strip().upper()
+        with self._lock:
+            self.commands.append(cmd)
+        if cmd == "*IDN?":
+            return IDN
+        if cmd in ("CHG ON", "CHG OFF"):
+            self._advance()
+            on = cmd.endswith("ON")
+            if on and not self.charge_enabled:
+                self.terminated = False  # 給電をやり直すと充電も始まり直す
+            self.charge_enabled = on
+            return "OK"
+        if cmd == "CHG?":
+            return "ON" if self.charge_enabled else "OFF"
+        if cmd == "READ?":
+            return self.reading() if self.gauge_ok else "ERR I2C"
+        return "ERR UNKNOWN"
+
+    # ---- サーバ ----
+    def start(self) -> "FakeArduino":
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.host, self.port))
+        srv.listen(4)
+        self.port = srv.getsockname()[1]
+        self._server = srv
+        self._running = True
+        threading.Thread(target=self._accept_loop, name="fake-arduino", daemon=True).start()
+        return self
+
+    @property
+    def url(self) -> str:
+        return f"socket://{self.host}:{self.port}"
+
+    def stop(self) -> None:
+        self._running = False
+        if self._server is not None:
+            try:
+                self._server.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._server.close()
+            self._server = None
+        for c in list(self._clients):
+            try:
+                c.close()
+            except OSError:
+                pass
+        self._clients.clear()
+
+    def _accept_loop(self) -> None:
+        while self._running:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                break
+            self._clients.append(conn)
+            threading.Thread(target=self._client_loop, args=(conn,), daemon=True).start()
+
+    def _client_loop(self, conn: socket.socket) -> None:
+        buf = b""
+        try:
+            while True:
+                data = conn.recv(1024)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    reply = self.handle(line.decode("ascii", errors="replace"))
+                    if not self.silent:
+                        conn.sendall((reply + "\n").encode("ascii"))
+        except OSError:
+            pass
+        finally:
+            if conn in self._clients:
+                self._clients.remove(conn)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Arduino（BQCycler）シミュレータ。SDL シミュレータも一緒に起動する")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=5026, help="Arduino のポート（既定 5026）")
+    ap.add_argument("--sdl-port", type=int, default=5025, help="SDL シミュレータのポート（既定 5025）")
+    ap.add_argument("--speed", type=float, default=1.0, help="時間の倍速（既定 1）")
+    ap.add_argument("--soc", type=float, default=0.3, help="開始時の充電状態 0〜1（既定 0.3）")
+    ap.add_argument("--capacity", type=float, default=3000.0, help="電池容量 mAh（既定 3000）")
+    args = ap.parse_args()
+    sdl = FakeSDL(args.host, args.sdl_port, speed=args.speed, soc=args.soc, capacity_mah=args.capacity,
+                  noise=0.001).start()
+    fake = FakeArduino(args.host, args.port, sdl=sdl).start()
+    print(f"SDL シミュレータ: {args.host}:{sdl.port}  Arduino シミュレータ: {fake.url}（{args.speed:g} 倍速）")
+    print("Ctrl+C で終了")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        fake.stop()
+        sdl.stop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,656 @@
+"""SDL_CycleLogger：充電（Arduino で BQ51013B の給電 ON）と放電（SDL の CC 放電）を交互にくり返す 1 回分の試験
+
+流れ（1 サイクル = 充電 → 放電）:
+    充電: 負荷 OFF のまま給電 ON。BQ27426 の平均電流が charge_done_ma 以下の状態が charge_done_s 秒続く、
+          または充電開始から charge_max_h 時間たったら給電 OFF
+    放電: SDL の CC で放電し、終止電圧以下が連続 3 回で負荷 OFF
+    cycles 回くり返したら、final_charge なら最後にもう一度充電して終わる
+GUI（cycle_gui.py）から使う。測定は別スレッドで行い、進行は events（queue.Queue）で知らせる:
+    ("sample", CycleSample) / ("phase", 区間) / ("status", str) / ("finished", CycleResult)
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import queue
+import threading
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import cycle_plotting
+import recorder
+from arduino_client import ArduinoClient, ArduinoError, GaugeError, GaugeReading
+from recorder import CSV_ENCODING, CSV_NEWLINE, Integrator, PartialWriter, _csv_line
+from sdl_client import SDLClient, SDLConnectionError, SDLError, SDLResponseError
+
+log = logging.getLogger("sdl.cycle")
+
+PHASE_CHARGE = "充電"
+PHASE_DISCHARGE = "放電"
+NAME_SUFFIX = "サイクル"        # 出力フォルダ・ファイル名の一番後ろ
+
+CHARGE_END_CURRENT = "電流"     # 充電電流がしきい値以下で続いた
+CHARGE_END_TIME = "時間"        # 充電の上限時間になった
+
+END_REASON_DONE = "完了"
+END_REASON_MANUAL = recorder.END_REASON_MANUAL
+END_REASON_COMM_LOST = recorder.END_REASON_COMM_LOST
+END_REASON_WRITE_ERROR = recorder.END_REASON_WRITE_ERROR
+END_REASON_ERROR = recorder.END_REASON_ERROR
+
+CUTOFF_CONSECUTIVE = 3
+MAX_INVALID = 10            # 数値でない応答・BQ27426 を読めないことがこの回数続いたら止める
+RECONNECT_ATTEMPTS = 10
+RECONNECT_INTERVAL = 1.0
+
+COLUMNS = ["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]", "電力量[Wh]",
+           "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "残容量[mAh]", "満充電容量[mAh]", "温度[℃]"]
+CYCLE_COLUMNS = ["サイクル", "充電時間[s]", "充電完了", "充電量[mAh]", "放電時間[s]", "放電容量[mAh]", "電力量[Wh]",
+                 "放電後SOC[%]", "満充電容量[mAh]"]
+
+
+class CycleStartError(Exception):
+    """試験を開始できない（メッセージは画面にそのまま出せる文言）"""
+
+
+@dataclass(frozen=True)
+class CycleConditions:
+    maker: str | None
+    full_voltage: str | None
+    model: str
+    current: float              # 放電電流 [A]
+    cutoff: float               # 終止電圧 [V]
+    interval: float             # 取得周期 [s]
+    charge_done_ma: float = 10.0   # 充電完了：BQ27426 の電流がこの値以下で
+    charge_done_s: float = 60.0    # この秒数続いたら
+    charge_max_h: float = 2.0      # 充電の上限時間 [h]
+    cycles: int = 1                # 充電 → 放電 をくり返す回数
+    final_charge: bool = True      # 最後にもう一度充電して終える
+    von: float | None = None       # 開始時に SDL に設定する Von [V]
+    number: str = ""
+
+
+@dataclass
+class CycleRecord:
+    """サイクルごとの結果（CSV の「サイクル結果」）"""
+    cycle: int
+    charge_s: float | None = None
+    charge_end: str = ""
+    charge_mah: float = 0.0
+    discharge_s: float | None = None
+    discharge_mah: float | None = None
+    discharge_wh: float | None = None
+    end_soc: int | None = None
+    full: int | None = None
+
+    def row(self) -> list[str]:
+        def num(v, fmt):
+            return format(v, fmt) if v is not None else ""
+        return [str(self.cycle), num(self.charge_s, ".0f"), self.charge_end,
+                f"{self.charge_mah:.1f}" if self.charge_s is not None else "", num(self.discharge_s, ".0f"),
+                num(self.discharge_mah, ".1f"), num(self.discharge_wh, ".3f"), num(self.end_soc, "d"),
+                num(self.full, "d")]
+
+
+@dataclass(frozen=True)
+class CycleSample:
+    timestamp: datetime
+    elapsed: float
+    cycle: int
+    phase: str
+    voltage: float | None
+    current: float | None
+    power: float | None
+    mah: float
+    wh: float
+    gauge: GaugeReading | None
+    texts: tuple[str, str, str] = ("", "", "")  # SDL の応答そのまま（電圧・電流・電力）
+
+    def row(self) -> list[str]:
+        g = self.gauge
+        vt, it, pt = self.texts
+        return [recorder.format_datetime_ms(self.timestamp), f"{self.elapsed:.3f}", str(self.cycle), self.phase,
+                vt or ("" if self.voltage is None else f"{self.voltage:.5f}"),
+                it or ("" if self.current is None else f"{self.current:.4f}"),
+                pt or ("" if self.power is None else f"{self.power:.4f}"),
+                f"{self.mah:.3f}", f"{self.wh:.4f}",
+                *(("", "", "", "", "", "") if g is None else
+                  (f"{g.voltage:.3f}", f"{g.current_ma:.0f}", str(g.soc), str(g.remaining), str(g.full),
+                   f"{g.temperature:.1f}"))]
+
+
+@dataclass
+class CycleResult:
+    end_reason: str
+    csv_path: Path | None = None
+    png_path: Path | None = None
+    partial_path: Path | None = None
+    error: str | None = None
+    save_ok: bool = True
+    load_off_ok: bool = True
+    charge_off_ok: bool = True
+    stopped_by_user: bool = False
+    records: list[CycleRecord] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
+
+
+def run_name(start: datetime, cond: CycleConditions) -> str:
+    """出力フォルダの名前（ファイル名は番号があれば末尾に _no<番号>）"""
+    name = recorder.name_from(start.strftime("%Y%m%d_%H%M"), recorder.MODE_CC, cond.current, cond.cutoff, cond.maker)
+    return f"{name}_{NAME_SUFFIX}"
+
+
+class CycleSession:
+    def __init__(self, sdl: SDLClient, arduino: ArduinoClient, folder: Path, conditions: CycleConditions, *,
+                 note: str = "", reconnect_attempts: int = RECONNECT_ATTEMPTS,
+                 reconnect_interval: float = RECONNECT_INTERVAL):
+        self.sdl = sdl
+        self.arduino = arduino
+        self.folder = Path(folder)
+        self.cond = conditions
+        self.note = note
+        self.reconnect_attempts = reconnect_attempts
+        self.reconnect_interval = reconnect_interval
+        self.events: queue.Queue = queue.Queue()
+        self.base_name: str | None = None
+        self.run_dir: Path | None = None
+        self.paths: dict[str, Path] = {}
+        self.start_time: datetime | None = None
+        self.start_monotonic: float | None = None
+        self.phase: str | None = None
+        self.cycle = 1
+        self.phase_start: float | None = None      # いまの区間を始めた time.monotonic
+        self.done_since: float | None = None       # 充電電流がしきい値以下になった time.monotonic
+        self.records: list[CycleRecord] = []
+        self.latest: CycleSample | None = None
+        self.result: CycleResult | None = None
+        self._marks: list[float] = []
+        self._integrator = Integrator()            # 放電（SDL の電流・電力）
+        self._charge_integrator = Integrator()     # 充電（BQ27426 の電流）
+        self._writer: PartialWriter | None = None
+        self._measured: str | None = None
+        self._von_prev: tuple[float, bool] | None = None
+        self._invalid = 0
+        self._gauge_invalid = 0
+        self._below = 0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._finished = threading.Event()
+        self._end_time: datetime | None = None
+        self._data_lock = threading.Lock()
+        self._t: list[float] = []
+        self._v: list[float] = []
+        self._gv: list[float] = []
+        self._gi: list[float] = []
+
+    # ---- 状態 ----
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and not self._finished.is_set()
+
+    @property
+    def finished(self) -> bool:
+        return self._finished.is_set()
+
+    @property
+    def final_charging(self) -> bool:
+        """最後の充電（サイクル数を終えたあと）"""
+        return self.cycle > self.cond.cycles
+
+    def graph_data(self) -> tuple[list[float], list[float], list[float], list[float]]:
+        """(経過時間, SDL の電圧, BQ27426 の電圧, BQ27426 の電流 [mA])。測れなかった点は nan"""
+        with self._data_lock:
+            return list(self._t), list(self._v), list(self._gv), list(self._gi)
+
+    def markers(self) -> list[float]:
+        """充電・放電を切り替えた経過時間 [s]（グラフの縦線）"""
+        return list(self._marks)
+
+    def phase_elapsed(self) -> float | None:
+        if self.phase_start is None or self.finished:
+            return None
+        return time.monotonic() - self.phase_start
+
+    def title_lines(self, base: str | None = None) -> list[str]:
+        c = self.cond
+        lines = [base or self.base_name or "（未開始）"]
+        second = [f"型番: {c.model}"] if c.model else []
+        second += [f"放電電流: {c.current:.3f} A", f"終止電圧: {c.cutoff:.3f} V",
+                   f"充電完了: {c.charge_done_ma:g} mA 以下 {c.charge_done_s:g} 秒 または {c.charge_max_h:g} 時間",
+                   f"{c.cycles} サイクル"]
+        lines.append(" / ".join(second))
+        done = [r for r in self.records if r.discharge_mah is not None]
+        if done:
+            lines.append("放電容量: " + " / ".join(f"{r.discharge_mah:.1f}" for r in done) + " mAh")
+        if self.result is not None:
+            lines.append(f"終了理由: {self.result.end_reason}")
+        return lines
+
+    # ---- 開始 ----
+    def start(self) -> None:
+        c = self.cond
+        try:
+            recorder.check_writable(self.folder)
+        except OSError as e:
+            raise CycleStartError(str(e)) from e
+        try:
+            self.sdl.set_load(False)
+            if self.sdl.load_state():
+                raise CycleStartError("SDL の負荷が OFF になりません。SDL の状態を確認してください")
+            self.sdl.setup_cc(c.current)
+        except SDLError as e:
+            raise CycleStartError(f"SDL を設定できません: {e}") from e
+        if c.von is not None:
+            try:
+                self._von_prev = self.sdl.von_settings()
+                self.sdl.set_von(c.von, latch=False)
+            except SDLError as e:
+                self._restore_von()
+                raise CycleStartError(f"SDL に Von（{c.von:.3f} V）を設定できませんでした: {e}") from e
+        start_time = datetime.now()
+        try:
+            self.run_dir = recorder.create_run_dir(self.folder, run_name(start_time, c))
+        except OSError as e:
+            self._restore_von()
+            raise CycleStartError(f"保存先にフォルダを作れません: {self.folder}（{e}）") from e
+        self.base_name = recorder.unique_base_name(self.run_dir, recorder.file_base_name(self.run_dir.name, c.number))
+        self.paths = recorder.output_paths(self.run_dir, self.base_name)
+        try:
+            self._writer = PartialWriter(self.paths["partial"], COLUMNS)
+        except OSError as e:
+            recorder.remove_dir_if_empty(self.run_dir)
+            self._restore_von()
+            raise CycleStartError(f"一時ファイルを作れません: {self.paths['partial']}（{e}）") from e
+        self.start_time = start_time
+        self.start_monotonic = time.monotonic()
+        try:
+            self._begin_charge(first=True)
+        except (SDLError, ArduinoError) as e:
+            self.arduino.charge_off_safely()
+            self._writer.close()
+            _unlink(self.paths["partial"])
+            recorder.remove_dir_if_empty(self.run_dir)
+            self._restore_von()
+            raise CycleStartError(f"充電を開始できません: {e}") from e
+        log.info("サイクル試験開始 %s 放電 %.3fA 終止 %.3fV 充電完了 %gmA/%gs 上限 %gh %d サイクル 最後に充電 %s",
+                 self.base_name, c.current, c.cutoff, c.charge_done_ma, c.charge_done_s, c.charge_max_h, c.cycles,
+                 c.final_charge)
+        self._thread = threading.Thread(target=self._run, name="cycle", daemon=True)
+        self._thread.start()
+
+    def request_stop(self) -> None:
+        """［ON/OFF］で止める（負荷 OFF・給電 OFF にして、ここまでを保存する）"""
+        self._stop_event.set()
+
+    def wait(self, timeout: float | None = None) -> CycleResult | None:
+        self._finished.wait(timeout)
+        return self.result
+
+    # ---- 区間の切り替え ----
+    def _set_phase(self, phase: str) -> None:
+        self.phase = phase
+        self.phase_start = time.monotonic()
+        self.done_since = None
+        self._below = 0
+        if self.start_monotonic is not None and self.latest is not None:
+            self._marks.append(self.phase_start - self.start_monotonic)
+        self.events.put(("phase", phase))
+
+    def _record_for(self, cycle: int) -> CycleRecord:
+        for r in self.records:
+            if r.cycle == cycle:
+                return r
+        r = CycleRecord(cycle)
+        self.records.append(r)
+        return r
+
+    def _begin_charge(self, first: bool = False) -> None:
+        self.arduino.set_charge(True)
+        self._charge_integrator = Integrator()
+        self._set_phase(PHASE_CHARGE)
+        log.info("%s サイクル目の充電を開始", self.cycle if not self.final_charging else "最後")
+        self._sample()
+
+    def _end_charge(self, reason: str) -> bool:
+        """充電を終える（給電 OFF）。続けるなら放電へ。終了したら False"""
+        if not self.arduino.charge_off_safely():
+            self._finish(END_REASON_ERROR, error="給電を止められなかったため停止しました。Arduino と回路を確認してください")
+            return False
+        r = self._record_for(self.cycle)
+        r.charge_s = time.monotonic() - self.phase_start
+        r.charge_end = reason
+        r.charge_mah = self._charge_integrator.mah
+        log.info("充電完了（%s）%.0fs %.1fmAh", reason, r.charge_s, r.charge_mah)
+        if self.final_charging:
+            self._finish(END_REASON_DONE)
+            return False
+        try:
+            self._integrator = Integrator()
+            self.sdl.set_load(True)
+            if not self.sdl.load_state():
+                raise SDLError("負荷が ON になりません。SDL の状態を確認してください")
+        except SDLError as e:
+            self._finish(END_REASON_ERROR, error=f"放電を開始できません: {e}")
+            return False
+        self._set_phase(PHASE_DISCHARGE)  # 画面のお知らせは phase で出す
+        return self._sample() != "done"
+
+    def _end_discharge(self) -> bool:
+        if not self.sdl.load_off_safely():
+            self._finish(END_REASON_ERROR, error="負荷を OFF にできなかったため停止しました")
+            return False
+        r = self._record_for(self.cycle)
+        r.discharge_s = time.monotonic() - self.phase_start
+        r.discharge_mah, r.discharge_wh = self._integrator.mah, self._integrator.wh
+        g = self.latest.gauge if self.latest else None
+        r.end_soc, r.full = (g.soc, g.full) if g else (None, None)
+        log.info("%d サイクル目の放電完了 %.1fmAh", self.cycle, r.discharge_mah)
+        self.cycle += 1
+        if self.final_charging and not self.cond.final_charge:
+            self._finish(END_REASON_DONE)
+            return False
+        try:
+            self._begin_charge()
+        except ArduinoError as e:
+            self._finish(END_REASON_ERROR, error=f"充電を開始できません: {e}")
+            return False
+        return not self.finished
+
+    # ---- 測定スレッド ----
+    def _run(self) -> None:
+        try:
+            self._loop()
+        except Exception as e:  # noqa: BLE001
+            log.exception("サイクル試験のスレッドで想定外のエラー")
+            if not self._finished.is_set():
+                self._finish(END_REASON_ERROR, error=f"想定外のエラーで停止しました: {e}")
+
+    def _loop(self) -> None:
+        c = self.cond
+        next_t = time.monotonic() + c.interval
+        while not self.finished:
+            if self._stop_event.wait(max(next_t - time.monotonic(), 0)):
+                self._finish(END_REASON_MANUAL, by_user=True)
+                return
+            next_t += c.interval
+            if next_t <= time.monotonic():
+                next_t = time.monotonic() + c.interval
+            outcome = self._sample()
+            if outcome == "done":
+                return
+            if outcome == "skip":  # 今回は測れなかった（前回の値で判定しない）
+                continue
+            s = self.latest
+            if self.phase == PHASE_CHARGE:
+                reason = self._charge_done(s)
+                if reason and not self._end_charge(reason):
+                    return
+            elif self.phase == PHASE_DISCHARGE and s.voltage is not None:
+                self._below = self._below + 1 if s.voltage <= c.cutoff else 0
+                if self._below >= CUTOFF_CONSECUTIVE and not self._end_discharge():
+                    return
+
+    def _charge_done(self, s: CycleSample) -> str | None:
+        """充電を終える理由（まだなら None）"""
+        c = self.cond
+        now = time.monotonic()
+        if s.gauge is not None and s.gauge.current_ma <= c.charge_done_ma:
+            if self.done_since is None:
+                self.done_since = now
+            if now - self.done_since >= c.charge_done_s - 1e-6:
+                return CHARGE_END_CURRENT
+        elif s.gauge is not None:
+            self.done_since = None
+        if now - self.phase_start >= c.charge_max_h * 3600 - 1e-6:
+            return CHARGE_END_TIME
+        return None
+
+    def _sample(self) -> str:
+        """SDL と BQ27426 を 1 回ずつ読んで記録する。'ok' / 'skip' / 'done'"""
+        now = time.monotonic()
+        timestamp = datetime.now()
+        try:
+            m = self.sdl.measure()
+            self._invalid = 0
+        except SDLResponseError as e:
+            self._invalid += 1
+            log.warning("SDL から数値でない応答（%d 回連続）: %s", self._invalid, e)
+            if self._invalid >= MAX_INVALID:
+                self._finish(END_REASON_COMM_LOST, error="SDL から数値でない応答が続いたため停止しました")
+                return "done"
+            return "skip"
+        except SDLConnectionError as e:
+            log.warning("SDL との通信エラー: %s", e)
+            outcome = self._reconnect_sdl()
+            if outcome != "ok":
+                self._finish(END_REASON_COMM_LOST if outcome != "stopped" else END_REASON_MANUAL,
+                             error=None if outcome == "stopped" else outcome, by_user=outcome == "stopped")
+                return "done"
+            return "skip"
+        try:
+            gauge = self.arduino.read_gauge()
+            self._gauge_invalid = 0
+        except GaugeError as e:
+            gauge = None
+            self._gauge_invalid += 1
+            log.warning("BQ27426 を読めません（%d 回連続）: %s", self._gauge_invalid, e)
+            if self._gauge_invalid == 3:
+                self._status("BQ27426 を読めません。配線を確認してください（記録は続けます）")
+        except ArduinoError as e:
+            log.warning("Arduino との通信エラー: %s", e)
+            outcome = self._reconnect_arduino()
+            if outcome != "ok":
+                self._finish(END_REASON_COMM_LOST if outcome != "stopped" else END_REASON_MANUAL,
+                             error=None if outcome == "stopped" else outcome, by_user=outcome == "stopped")
+                return "done"
+            gauge = None
+        elapsed = now - self.start_monotonic
+        if self.phase == PHASE_DISCHARGE:
+            mah, wh = self._integrator.add(elapsed, m.current, m.power)
+        else:
+            mah, wh = 0.0, 0.0
+            if gauge is not None:
+                i = max(gauge.current_ma, 0.0) / 1000
+                self._charge_integrator.add(elapsed, i, i * gauge.voltage)
+        sample = CycleSample(timestamp, elapsed, self.cycle, self.phase, m.voltage, m.current, m.power, mah, wh,
+                             gauge, (m.voltage_text, m.current_text, m.power_text))
+        try:
+            self._writer.append(sample)
+        except OSError as e:
+            self._finish(END_REASON_WRITE_ERROR, error=f"保存先に書き込めなくなったため停止しました（{e}）")
+            return "done"
+        with self._data_lock:
+            self._t.append(elapsed)
+            self._v.append(m.voltage)
+            self._gv.append(gauge.voltage if gauge else math.nan)
+            self._gi.append(gauge.current_ma if gauge else math.nan)
+        self.latest = sample
+        self.events.put(("sample", sample))
+        return "ok"
+
+    def _reconnect_sdl(self) -> str:
+        for attempt in range(1, self.reconnect_attempts + 1):
+            if self._stop_event.wait(self.reconnect_interval):
+                return "stopped"
+            try:
+                self.sdl.reconnect()
+                on = self.sdl.load_state()
+            except SDLError as e:
+                log.warning("SDL 再接続失敗（%d/%d）: %s", attempt, self.reconnect_attempts, e)
+                continue
+            if self.phase == PHASE_DISCHARGE and not on:
+                return "再接続後、SDL の負荷が OFF になっていたため停止しました"
+            if self.phase != PHASE_DISCHARGE and on:
+                self.sdl.load_off_safely()
+            log.info("SDL に再接続しました（%d/%d）", attempt, self.reconnect_attempts)
+            return "ok"
+        return f"SDL に {self.reconnect_attempts} 回再接続を試みましたが復帰しませんでした"
+
+    def _reconnect_arduino(self) -> str:
+        for attempt in range(1, self.reconnect_attempts + 1):
+            if self._stop_event.wait(self.reconnect_interval):
+                return "stopped"
+            try:
+                self.arduino.reconnect()
+                # 再接続で Arduino がリセットされると給電 OFF に戻るので、いまの区間に合わせ直す
+                self.arduino.set_charge(self.phase == PHASE_CHARGE)
+            except ArduinoError as e:
+                log.warning("Arduino 再接続失敗（%d/%d）: %s", attempt, self.reconnect_attempts, e)
+                continue
+            log.info("Arduino に再接続しました（%d/%d）", attempt, self.reconnect_attempts)
+            return "ok"
+        return f"Arduino に {self.reconnect_attempts} 回再接続を試みましたが復帰しませんでした"
+
+    def _status(self, text: str) -> None:
+        self.events.put(("status", text))
+
+    # ---- 終了・保存 ----
+    def _finish(self, reason: str, error: str | None = None, by_user: bool = False) -> None:
+        if self._finished.is_set():
+            return
+        load_off_ok = self.sdl.load_off_safely()
+        charge_off_ok = self.arduino.charge_off_safely()
+        if load_off_ok:
+            self._restore_von()
+        if self._writer is not None:
+            self._writer.close()
+        # 途中で止めた回の放電・充電も、そこまでの値を残す
+        if self.phase == PHASE_DISCHARGE and reason != END_REASON_DONE:
+            r = self._record_for(self.cycle)
+            if r.discharge_mah is None:
+                r.discharge_s = time.monotonic() - self.phase_start
+                r.discharge_mah, r.discharge_wh = self._integrator.mah, self._integrator.wh
+        elif self.phase == PHASE_CHARGE and reason != END_REASON_DONE:
+            r = self._record_for(self.cycle)
+            if r.charge_s is None:
+                r.charge_s, r.charge_end = time.monotonic() - self.phase_start, "中断"
+                r.charge_mah = self._charge_integrator.mah
+        self._end_time = datetime.now()
+        result = CycleResult(end_reason=reason, load_off_ok=load_off_ok, charge_off_ok=charge_off_ok,
+                             stopped_by_user=by_user, records=self.records)
+        if error:
+            result.messages.append(error)
+        if not load_off_ok:
+            result.messages.append("負荷 OFF を送信できませんでした。SDL 本体で負荷を OFF にしてください")
+        if not charge_off_ok:
+            result.messages.append("給電を止められませんでした。BQ51013B の EN1/EN2 と Arduino を確認してください")
+        self.result = result
+        log.info("サイクル試験終了 %s 理由: %s サイクル %d", self.base_name, reason, len(self.records))
+        self._save(result)
+        self.phase_start = None
+        self._finished.set()
+        self.events.put(("finished", result))
+
+    def _restore_von(self) -> None:
+        if self._von_prev is None:
+            return
+        von, latch = self._von_prev
+        self._von_prev = None
+        try:
+            self.sdl.set_von(von, latch)
+        except SDLError as e:
+            log.warning("Von を元に戻せませんでした: %s", e)
+
+    def save(self) -> CycleResult:
+        """［CSV保存］：もう一度保存する（上書きせず <ベース名>_2.csv …）。備考は呼んだ時点の self.note"""
+        result = self.result
+        if result is None:
+            raise RuntimeError("保存できるデータがありません")
+        result.error = None
+        base = None if result.csv_path is None else recorder.unique_base_name(self.run_dir, self.base_name)
+        self._save(result, base)
+        return result
+
+    def _save(self, result: CycleResult, base: str | None = None) -> None:
+        paths = self.paths if base is None else recorder.output_paths(self.run_dir, base)
+        partial = self.paths["partial"]
+        try:
+            if self._measured is None:
+                with open(partial, "r", encoding=CSV_ENCODING, newline="") as fp:
+                    self._measured = fp.read()
+            write_cycle_csv(paths["csv"], self, result, self._measured)
+        except OSError as e:
+            log.error("CSV を作れません %s: %s", paths["csv"], e)
+            result.save_ok = False
+            result.partial_path = partial if partial.exists() else None
+            result.error = f"保存できませんでした。一時ファイル: {partial}" if partial.exists() else \
+                f"保存できませんでした: {paths['csv']}（{e}）"
+            return
+        result.save_ok = True
+        result.csv_path = paths["csv"]
+        try:
+            t, v, gv, gi = self.graph_data()
+            cycle_plotting.render_png(paths["png"], t, v, gv, gi, self.cond.cutoff, self.cond.current,
+                                      self.title_lines(paths["csv"].stem), markers=self.markers())
+            result.png_path = paths["png"]
+        except Exception as e:  # noqa: BLE001 - グラフの失敗で CSV を失わない
+            log.exception("グラフ画像を保存できません")
+            result.error = f"グラフ画像を保存できませんでした（{e}）"
+        _unlink(partial)
+        log.info("保存 %s", result.csv_path)
+
+
+def info_rows(session: CycleSession, result: CycleResult) -> list[list[str]]:
+    c = session.cond
+    full = c.full_voltage[:-1] if c.full_voltage else ""
+    return [
+        ["試験情報"],
+        ["開始日時", recorder.format_datetime(session.start_time)],
+        ["終了日時", recorder.format_datetime(session._end_time or datetime.now())],
+        ["終了理由", result.end_reason],
+        ["メーカー", c.maker or ""],
+        ["満充電電圧[V]", full],
+        ["型番", c.model or ""],
+        ["番号", c.number or ""],
+        ["放電電流[A]", f"{c.current:.3f}"],
+        ["終止電圧[V]", f"{c.cutoff:.3f}"],
+        ["充電完了電流[mA]", f"{c.charge_done_ma:g}"],
+        ["充電完了時間[s]", f"{c.charge_done_s:g}"],
+        ["充電上限[h]", f"{c.charge_max_h:g}"],
+        ["サイクル数", str(c.cycles)],
+        ["最後に充電", "する" if c.final_charge else "しない"],
+        ["取得周期[s]", recorder.format_interval(c.interval)],
+        ["機器", session.sdl.idn],
+        ["Arduino", session.arduino.idn],
+    ]
+
+
+def write_cycle_csv(path: Path, session: CycleSession, result: CycleResult, measured: str) -> None:
+    """試験情報 ＋ 備考 ＋ 空行 ＋ サイクル結果 ＋ 空行 ＋ 測定データ。同名があれば FileExistsError"""
+    path = Path(path)
+    text = "".join(_csv_line(r) for r in info_rows(session, result))
+    text += '備考,"' + (session.note or "").replace('"', '""') + '"' + CSV_NEWLINE
+    text += CSV_NEWLINE + _csv_line(["サイクル結果"]) + _csv_line(CYCLE_COLUMNS)
+    for r in result.records:
+        row = r.row()
+        if r.cycle > session.cond.cycles:
+            row[0] = "最後の充電"  # サイクル数を終えたあとの充電
+        text += _csv_line(row)
+    text += CSV_NEWLINE
+    try:
+        with open(path, "x", encoding=CSV_ENCODING, newline="") as fp:
+            fp.write(text)
+            fp.write(measured)
+            fp.flush()
+            os.fsync(fp.fileno())
+    except FileExistsError:
+        raise
+    except OSError:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _unlink(path: Path) -> None:
+    try:
+        Path(path).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log.warning("一時ファイルを削除できません %s: %s", path, e)

@@ -343,12 +343,13 @@ def png_title_lines(base: str | None, model: str, current: float | None, cutoff:
 
 def render_png(path: Path, elapsed: Sequence[float], voltage: Sequence[float], current: Sequence[float],
                cutoff: float | None, set_current: float | None, title_lines: list[str],
-               markers: Sequence[float] = (), lower: str = LOWER_CURRENT) -> Figure:
+               markers: Sequence[float] = (), lower: str = LOWER_CURRENT, before_save=None) -> Figure:
     """1600×1000 px の白背景 PNG を保存する（画面のグラフとは別の Figure で描く）。
 
     横軸はいつも測定全体に合わせる（画面の横軸の設定には関係なく、最初から最後までが収まる）。
     markers: 縦線を引く経過時間 [s]（オフセットを入れたとき、負荷を ON・OFF にした時刻）。
-    lower: 下段の縦軸名（LOWER_CURRENT / LOWER_POWER）。current・set_current はその量の値と設定値
+    lower: 下段の縦軸名（LOWER_CURRENT / LOWER_POWER）。current・set_current はその量の値と設定値。
+    before_save: 保存の直前に (fig, ax_v, ax_i) を渡して呼ぶ関数（線や軸を足すとき）
     """
     setup_fonts()
     fig = Figure(figsize=PNG_SIZE_INCH, dpi=PNG_DPI, facecolor=C["png-bg"])
@@ -383,5 +384,7 @@ def render_png(path: Path, elapsed: Sequence[float], voltage: Sequence[float], c
     n = len(title_lines)
     fig.suptitle("\n".join(title_lines), color=C["png-text"], fontsize=15, linespacing=1.5, y=0.985, va="top")
     fig.subplots_adjust(left=0.07, right=0.97, bottom=0.08, top=0.92 - 0.035 * (n - 1))
+    if before_save is not None:
+        before_save(fig, ax_v, ax_i)  # SDL_CycleLogger が線を足す
     fig.savefig(str(path), dpi=PNG_DPI, format="png", facecolor=C["png-bg"])
     return fig  # 確認用（呼び出し側は使わなくてよい）

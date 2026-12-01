@@ -258,11 +258,11 @@ def _csv_line(values: list[str]) -> str:
 class PartialWriter:
     """一時ファイル（<ベース名>_partial.csv）に測定行を 1 行ずつ追記する（毎行 flush）"""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, columns: list[str] = COLUMNS):
         self.path = Path(path)
-        # 新規作成のみ（既存ファイルは上書きしない）
+        # 新規作成のみ（既存ファイルは上書きしない）。columns は列見出し（SDL_CycleLogger は列が違う）
         self._fp = open(self.path, "x", encoding=CSV_ENCODING, newline="")
-        self._write(_csv_line(COLUMNS))
+        self._write(_csv_line(columns))
 
     def _write(self, text: str) -> None:
         self._fp.write(text)

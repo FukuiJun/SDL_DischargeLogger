@@ -125,6 +125,26 @@ jobs:
           Write-Host ("起動時間（ウィンドウ表示まで）: " + (($times | ForEach-Object { "{0:N2}秒" -f $_ }) -join " / "))
           if ($times[1] -gt 10 -or $times[2] -gt 10) { throw "起動に 10 秒以上かかっています" }
 
+      # SDL_CycleLogger（2 つ目の exe）も起動してウィンドウが出ることを確かめる
+      - name: Smoke test SDL_CycleLogger
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "smoke_cycle"
+          Copy-Item dist\SDL_CycleLogger $dir -Recurse
+          $exePath = Join-Path $dir "SDL_CycleLogger.exe"
+          if (-not (Test-Path $exePath)) { throw "dist\SDL_CycleLogger\SDL_CycleLogger.exe がありません" }
+          $ready = Join-Path $env:RUNNER_TEMP "ready-cycle.txt"
+          $env:SDL_LOGGER_READY_FILE = $ready
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $exePath -PassThru
+          while (-not (Test-Path $ready)) {
+            if ($p.HasExited) { throw "SDL_CycleLogger.exe が終了しました（終了コード $($p.ExitCode)）" }
+            if ($sw.Elapsed.TotalSeconds -gt 90) { throw "90 秒たっても SDL_CycleLogger のウィンドウが表示されません" }
+            Start-Sleep -Milliseconds 20
+          }
+          Write-Host ("SDL_CycleLogger の起動時間: {0:N2}秒" -f $sw.Elapsed.TotalSeconds)
+          taskkill /PID $p.Id /T /F | Out-Null
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -138,6 +158,9 @@ jobs:
           New-Item -ItemType Directory -Path out | Out-Null
           Copy-Item dist\SDL_DischargeLogger out -Recurse
           Copy-Item README.md out\SDL_DischargeLogger
+          Copy-Item dist\SDL_CycleLogger out -Recurse
+          Copy-Item README.md out\SDL_CycleLogger
+          Copy-Item arduino\BQCycler out\SDL_CycleLogger\BQCycler -Recurse   # Arduino のスケッチ
 
       - uses: actions/upload-artifact@v4
         with:
@@ -146,7 +169,8 @@ jobs:
           if-no-files-found: error
 
       # リリースするときだけ（タグ vX.Y.Z のプッシュ／Run workflow でバージョン指定）：
-      # Releases に SDL_DischargeLogger-vX.Y.Z.zip（展開すると SDL_DischargeLogger フォルダ。中に exe・_internal・README.md）を載せる
+      # Releases に SDL_DischargeLogger-vX.Y.Z.zip（展開すると SDL_DischargeLogger と SDL_CycleLogger の 2 フォルダ。
+      # それぞれ中に exe・_internal・README.md。SDL_CycleLogger には Arduino のスケッチ BQCycler も）を載せる
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_version != '')
         shell: pwsh
@@ -166,17 +190,19 @@ jobs:
             throw "タグ $tag と src\main.py の VERSION ($version) が一致しません。タグは v$version にしてください（VERSION を変える場合は先にコミット）"
           }
           $zip = "SDL_DischargeLogger-$tag.zip"
-          Compress-Archive -Path out\SDL_DischargeLogger -DestinationPath $zip
+          Compress-Archive -Path out\SDL_DischargeLogger, out\SDL_CycleLogger -DestinationPath $zip
           $notes = @"
           ## ダウンロードと導入
           1. 下の **$zip** をダウンロード（「Source code」はソースコードで、exe は入っていません）
-          2. zip を右クリック →「すべて展開」すると **SDL_DischargeLogger** フォルダができます
-          3. フォルダごと好きな場所に置き、中の **SDL_DischargeLogger.exe** をダブルクリック
+          2. zip を右クリック →「すべて展開」すると **SDL_DischargeLogger** と **SDL_CycleLogger** の 2 つのフォルダができます
+          3. フォルダごと好きな場所に置き、中の **SDL_DischargeLogger.exe**（放電の記録）または
+             **SDL_CycleLogger.exe**（Arduino で充電を切り替える充放電サイクル試験）をダブルクリック
              （Python・NI-VISA などのインストールは不要。exe だけを取り出しても動きません。同じフォルダの _internal が必要です）
           4. 設定ファイル・ログ・保存先の初期値は exe と同じフォルダです。書き込めるフォルダ（C:\Program Files 以外）に置いてください
           5. v1.0.8 以前（exe 1 つの形）から移る場合は、前の exe の隣の sdl_logger_settings.json を新しいフォルダにコピーすると設定を引き継げます
 
           PC と SDL1020X-E の LAN 設定・使い方は同梱の README.md を参照してください。
+          SDL_CycleLogger で使う Arduino（Uno R4 WiFi）のスケッチは SDL_CycleLogger\BQCycler フォルダにあります。
 
           ## 注意
           - CC・CP 設定・負荷 ON/OFF・Von の SCPI コマンド（SPEC.md Q-02）は実機での確認前です。
