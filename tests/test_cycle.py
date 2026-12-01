@@ -33,7 +33,7 @@ def clients(sdl_fake, ard):
 
 
 def cond(**kw):
-    base = dict(maker="Panasonic", full_voltage=None, model="NCR18650B", current=1.0, cutoff=3.0, interval=0.1,
+    base = dict(model="NCR18650B", current=1.0, cutoff=3.0, interval=0.1,
                 charge_done_ma=10, charge_done_s=0.3, charge_max_h=1.0, cycles=2, final_charge=True, von=2.9,
                 number="7")
     base.update(kw)
@@ -82,7 +82,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     sdl, a = clients(fake, ard)
     s = CycleSession(sdl, a, tmp_path, cond(), note="メモ")
     s.start()
-    assert s.base_name.endswith("_SDL_1000mA_3000mV_pa_サイクル_no7") and s.run_dir.name.endswith("_pa_サイクル")
+    assert s.base_name.endswith("_SDL_1000mA_3000mV_サイクル_no7") and s.run_dir.name.endswith("_3000mV_サイクル")
     assert ard.charge_enabled and not fake.load_on and fake.von == 2.9
     phases = []
     end = time.monotonic() + 60
@@ -104,6 +104,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     d = {row[0]: row[1:] for row in rows if row}
     assert d["終了理由"] == ["完了"] and d["サイクル数"] == ["2"] and d["最後に充電"] == ["する"]
     assert d["Arduino"] == ["BQCYCLER,1.0"] and d["備考"] == ["メモ"]
+    assert "メーカー" not in d and "満充電電圧[V]" not in d  # SDL_CycleLogger では選ばない
     i = rows.index(["サイクル結果"])
     assert rows[i + 1][:3] == ["サイクル", "充電時間[s]", "充電完了"]
     assert [row[0] for row in rows[i + 2:i + 5]] == ["1", "2", "最後の充電"]
@@ -245,6 +246,8 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
     fake, ard = bench
     app = cycle_app
     assert app.state_label["text"] == "未接続（SDL・Arduino）" and not app.onoff_btn.enabled
+    assert not hasattr(app, "maker_var") and not hasattr(app, "full_var")  # メーカー・満充電電圧は選ばない
+    assert [c["text"] for c in app.chip_values][4] == "1 s"  # 5 つ目のチップは取得周期
     app.host_var.set("127.0.0.1")
     app.port_var.set(str(fake.port))
     app.on_connect_sdl()

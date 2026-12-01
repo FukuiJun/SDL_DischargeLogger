@@ -117,8 +117,8 @@ class CycleApp:
         gui.App._set_window_icon(self)
 
         self._build()
-        for var in (self.maker_var, self.full_var, self.current_var, self.cutoff_var,
-                    self.number_var, self.done_ma_var, self.done_s_var, self.max_h_var, self.cycles_var):
+        for var in (self.current_var, self.cutoff_var, self.interval_var, self.number_var, self.done_ma_var,
+                    self.done_s_var, self.max_h_var, self.cycles_var):
             var.trace_add("write", lambda *_: self._refresh())
         self._refresh()
         root.after(POLL_MS, self._poll)
@@ -229,14 +229,13 @@ class CycleApp:
         chips = tk.Frame(lcd, bg=bg)
         chips.grid(row=5, column=0, sticky="ew", pady=(px(8), px(12)))
         self.chip_values: list[tk.Label] = []
-        for k, name in enumerate(("放電電流", "終止電圧", "充電完了", "サイクル", "メーカー")):
+        for k, name in enumerate(("放電電流", "終止電圧", "充電完了", "サイクル", "取得周期")):
             chips.columnconfigure(k, weight=1, uniform="chip")
-            border = C["lcd-accent"] if name == "メーカー" else C["chip-border"]
+            border = C["chip-border"]
             cell = tk.Frame(chips, bg=bg, highlightthickness=1, highlightbackground=border, pady=px(4))
             cell.grid(row=0, column=k, sticky="ew", padx=(0 if k == 0 else px(3), 0 if k == 4 else px(3)))
             tk.Label(cell, text=name, font=f.ui_px(12), bg=bg, fg=C["lcd-label"]).pack()
-            value = tk.Label(cell, text=DASH, font=f.ui_px(14) if name == "メーカー" else f.num_px(14),
-                             bg=bg, fg=C["lcd-white"])
+            value = tk.Label(cell, text=DASH, font=f.num_px(14), bg=bg, fg=C["lcd-white"])
             value.pack()
             self.chip_values.append(value)
 
@@ -252,15 +251,7 @@ class CycleApp:
         lab = {"bg": C["panel"], "fg": C["text-sub"], "font": f.ui_px(13)}
 
         tk.Label(body, text="試験条件", font=f.ui_px(15, True), bg=C["panel"], fg=C["text"]).pack(anchor="w")
-        self.maker_var = tk.StringVar(value="")
-        self.full_var = tk.StringVar(value="")
-        self.segments = []
-        for label, var, options in (("メーカー", self.maker_var, recorder.MAKERS),
-                                    ("満充電電圧", self.full_var, recorder.FULL_VOLTAGES)):
-            tk.Label(body, text=label, **lab).pack(anchor="w", pady=(px(12), px(6)))
-            seg = Segmented(body, f, var, [("未選択", "")] + [(o, o) for o in options])
-            seg.frame.pack(fill="x")
-            self.segments.append(seg)
+        self.segments = []  # 選択式の入力（取得周期）。試験中は変えられない
 
         form = tk.Frame(body, bg=C["panel"])
         form.pack(fill="x", pady=(px(12), 0))
@@ -311,7 +302,7 @@ class CycleApp:
         box(cell, self.max_h_var, 60)
         note(cell, "サイクル数")
         box(cell, self.cycles_var, 52)
-        # 取得周期は 1・2・5・10 秒から選ぶ（メーカーと同じボタン形式）
+        # 取得周期は 1・2・5・10 秒から選ぶ（ボタン形式）
         self.interval_segment = Segmented(row(5, "取得周期 [s]"), f, self.interval_var,
                                           [(f"{v:g}", f"{v:g}") for v in cycle_settings.INTERVAL_PRESETS])
         self.interval_segment.frame.pack(fill="x")
@@ -448,10 +439,16 @@ class CycleApp:
         chips = [display.fmt_current(cur) if cur is not None else DASH,
                  display.fmt_voltage(cutoff) if cutoff is not None else DASH,
                  f"{ma:g}mA {sec:g}s" if ma is not None and sec is not None else DASH,
-                 cycles or DASH, self.maker_var.get() or DASH]
+                 cycles or DASH, f"{self._shown_interval()} s" if self._shown_interval() else DASH]
         for label, value in zip(self.chip_values, chips):
             label.configure(text=value, fg=C["lcd-dim"] if value == DASH else C["lcd-white"])
         self._render_values()
+
+    def _shown_interval(self) -> str:
+        """条件チップの取得周期（試験中は試験の値）"""
+        if self.running and self.session is not None:
+            return f"{self.session.cond.interval:g}"
+        return self.interval_var.get()
 
     def _update_state_label(self) -> None:
         s, session = self.state, self.session
@@ -485,7 +482,7 @@ class CycleApp:
             return f"保存済み: {r.csv_path.name}" if r.csv_path else "保存できませんでした（一時ファイルを残しました）"
         cur = try_number(self.current_var.get(), settings_mod.CURRENT_RANGE)
         cutoff = try_number(self.cutoff_var.get(), settings_mod.CUTOFF_RANGE)
-        name = recorder.name_from("YYYYMMDD_HHMM", recorder.MODE_CC, cur, cutoff, self.maker_var.get() or None)
+        name = recorder.name_from("YYYYMMDD_HHMM", recorder.MODE_CC, cur, cutoff, None)
         return f"保存予定: {recorder.file_base_name(name + '_サイクル', self.number_var.get() or None)}.csv"
 
     def _fit_plan(self) -> None:
@@ -654,8 +651,7 @@ class CycleApp:
         interval = float(self.interval_var.get() or 0)
         if interval not in cycle_settings.INTERVAL_PRESETS:
             raise InputError("取得周期は 1・2・5・10 秒から選んでください")
-        return CycleConditions(maker=self.maker_var.get() or None, full_voltage=self.full_var.get() or None,
-                               model=self.model_var.get().strip(), current=current, cutoff=cutoff, interval=interval,
+        return CycleConditions(model=self.model_var.get().strip(), current=current, cutoff=cutoff, interval=interval,
                                charge_done_ma=done_ma, charge_done_s=done_s, charge_max_h=max_h, cycles=cycles,
                                final_charge=self.final_charge_var.get(), von=round(cutoff - gui.VON_OFFSET_V, 3),
                                number=self.number_var.get())

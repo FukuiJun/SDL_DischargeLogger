@@ -59,8 +59,6 @@ class CycleStartError(Exception):
 
 @dataclass(frozen=True)
 class CycleConditions:
-    maker: str | None
-    full_voltage: str | None
     model: str
     current: float              # 放電電流 [A]
     cutoff: float               # 終止電圧 [V]
@@ -140,7 +138,7 @@ class CycleResult:
 
 def run_name(start: datetime, cond: CycleConditions) -> str:
     """出力フォルダの名前（ファイル名は番号があれば末尾に _no<番号>）"""
-    name = recorder.name_from(start.strftime("%Y%m%d_%H%M"), recorder.MODE_CC, cond.current, cond.cutoff, cond.maker)
+    name = recorder.name_from(start.strftime("%Y%m%d_%H%M"), recorder.MODE_CC, cond.current, cond.cutoff, None)
     return f"{name}_{NAME_SUFFIX}"
 
 
@@ -596,14 +594,11 @@ class CycleSession:
 
 def info_rows(session: CycleSession, result: CycleResult) -> list[list[str]]:
     c = session.cond
-    full = c.full_voltage[:-1] if c.full_voltage else ""
     return [
         ["試験情報"],
         ["開始日時", recorder.format_datetime(session.start_time)],
         ["終了日時", recorder.format_datetime(session._end_time or datetime.now())],
         ["終了理由", result.end_reason],
-        ["メーカー", c.maker or ""],
-        ["満充電電圧[V]", full],
         ["型番", c.model or ""],
         ["番号", c.number or ""],
         ["放電電流[A]", f"{c.current:.3f}"],
