@@ -212,7 +212,7 @@ class WiringCheck:
             g = self.arduino.read_gauge()
         except ArduinoError as e:
             self._set("i2c", NG, str(e),
-                      "Qwiic（SDA・SCL・3.3V・GND）の配線、BQ27426 の電源（電池がつながっているか）を確認してください")
+                      "A4（SDA）・A5（SCL）・GND の配線とプルアップ、BQ27426 の電源（電池がつながっているか）を確認してください")
             return None
         detail = f"{g.voltage:.3f} V / {g.temperature:.1f} ℃ / SOC {g.soc} %"
         if not (2.0 <= g.voltage <= 5.0) or not (-20 <= g.temperature <= 80):

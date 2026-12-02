@@ -47,7 +47,7 @@ def test_i2c_error_skips_gauge_checks(bench):
     fake, ard, sdl, a = bench
     ard.gauge_ok = False
     items, result, _ = run(sdl, a)
-    assert items["i2c"].status == NG and "Qwiic" in items["i2c"].hint
+    assert items["i2c"].status == NG and "A4（SDA）" in items["i2c"].hint
     assert [items[k].status for k in ("voltage", "charge", "charge_stop")] == [SKIP] * 3
     assert items["discharge"].status == WARN  # SDL の電流だけ確かめる
     assert not result.ok and "BQ27426 との通信" in result.summary()

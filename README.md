@@ -242,17 +242,18 @@ PC のフリーズ・電源断ではソフトから負荷を止められませ�
 同じ PC の時刻で一緒に記録します（BQ27426 の評価向け）。
 
 ```
-SDL1020X-E ──LAN── PC ──USB── Arduino Uno R4 WiFi ──EN1/EN2── BQ51013B（ワイヤレス受電）─ BQ25616（充電）
-     │                                      └──Qwiic（I2C 3.3V）── BQ27426（燃料ゲージ）
+SDL1020X-E ──LAN── PC ──USB── Arduino Uno ──EN1/EN2── BQ51013B（ワイヤレス受電）─ BQ25616（充電）
+     │                               └──A4/A5（I2C）── BQ27426（燃料ゲージ）
      └──────────────── 電池（回路）
 ```
 
 ### 準備
-1. Arduino IDE で `SDL_CycleLogger\BQCycler\BQCycler.ino`（リポジトリでは `arduino/BQCycler/`）を Uno R4 WiFi に書き込む
+1. Arduino IDE で `SDL_CycleLogger\BQCycler\BQCycler.ino`（リポジトリでは `arduino/BQCycler/`）を Arduino Uno（R4 WiFi・R4 Minima・R3）に書き込む
    （SOH を表示するにはスケッチ 1.1 以降が必要です。古いスケッチのままでも動き、SOH は「—」になります）
 2. 配線
    - Arduino の **D7** ─[1kΩ]─ 2N3904 のベース。コレクタは EN1・EN2（2 本まとめて 3.3V へ 10kΩ でプルアップ）、エミッタは GND（BQ51013B の PGND と共通）
-   - BQ27426 の SDA・SCL・GND を Arduino の **Qwiic コネクタ**（3.3V の I2C）へ
+   - BQ27426 の SDA を **A4**、SCL を **A5**、VSS（電池のマイナス）を Arduino の **GND** へ。SDA・SCL はそれぞれ 5.1kΩ で 5V へプルアップ
+     （BQ27426 の SDA・SCL の絶対最大定格は 6V。Uno R4 WiFi の Qwiic コネクタ（3.3V）を使うときは、スケッチの `GAUGE_WIRE` を `Wire1` にする）
    - **プルアップの 3.3V と Arduino の電源は PC の USB から取る**（BQ51013B の出力から取らない。また、Arduino の電源が落ちると EN が LOW に戻り、放電中でも給電が再開します）
 3. `SDL_CycleLogger.exe` を起動し、SDL の IP と Arduino の COM ポートを選んでそれぞれ［接続］
 
@@ -283,7 +284,7 @@ SDL1020X-E ──LAN── PC ──USB── Arduino Uno R4 WiFi ──EN1/EN2�
 |---|---|---|---|
 | 1 | Arduino との通信 | `*IDN?` に `BQCYCLER` が返る（スケッチ 1.0 は「注意」：SOH が出ない） | USB ケーブル・COM ポート・スケッチの書き込み |
 | 2 | SDL との通信 | `*IDN?` に応答がある | LAN ケーブル・IP アドレス |
-| 3 | BQ27426 との通信（I2C） | `READ?` で値が読め、電圧 2〜5 V・温度 −20〜80 ℃ | Qwiic（SDA・SCL・3.3V・GND）、BQ27426 の電源 |
+| 3 | BQ27426 との通信（I2C） | `READ?` で値が読め、電圧 2〜5 V・温度 −20〜80 ℃ | A4（SDA）・A5（SCL）・GND・プルアップ、BQ27426 の電源（電池） |
 | 4 | 電池電圧（SDL と BQ27426） | 2 つの電圧の差が 0.10 V 以内、異常検知の電圧未満 | SDL の入力端子、BQ27426 の BAT 端子 |
 | 5 | 充電（給電 ON） | BQ27426 が +20 mA 以上を示す（10 秒まで待つ） | D7 → 1kΩ → 2N3904 → EN1・EN2、送電側の電源、受電コイルの位置、充電 IC → 電池。マイナスならセンス抵抗の向き。4.10 V 以上で流れないときは「注意」（満充電に近い） |
 | 6 | 充電の停止（給電 OFF） | 充電電流が 20 mA 未満になる | EN1・EN2 が HIGH になるか（2N3904・プルアップ） |
@@ -339,7 +340,7 @@ CSV は 1 本で、試験情報・備考のあとに **サイクル結果**（�
 | `CHG?` | `ON` / `OFF` |
 | `READ?` | `V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981`（mV・mA・%・%・mAh・mAh・0.1K。SOH は BQ27426 の StateOfHealth（0x20）で、まだ求めていないときは -1。読めないときは `ERR I2C`） |
 
-**注意**：BQ27426 の I2C を 3.3V につなぐ前提です。SDA・SCL の許容電圧、EN1・EN2 の絶対最大定格、BQ25616 の BATFET の許容電流はデータシートで確認してください。
+**注意**：BQ27426 の SDA・SCL は 5V プルアップ（絶対最大定格 6V 以内）。EN1・EN2 の絶対最大定格、BQ25616 の BATFET の許容電流はデータシートで確認してください。
 電子負荷をつなぐ位置は、BQ27426 のセンス抵抗を電流が通る位置にしてください（電池寄りにつなぐとゲージが放電を検知しません）。
 
 ---
@@ -400,7 +401,7 @@ py -3.12 src\cli.py --host 127.0.0.1 --current 0.4 --cutoff 3.0 --series 4 --rat
 │   ├─ cycle_plotting.py SDL_CycleLogger のグラフ（BQ27426 の電圧・電流を足す）
 │   ├─ cycle_settings.py SDL_CycleLogger の設定ファイル（sdl_cycle_settings.json）
 │   └─ arduino_client.py Arduino との通信（pyserial）
-├─ arduino/BQCycler/  Arduino Uno R4 WiFi のスケッチ（給電 ON/OFF・BQ27426 の読み出し）
+├─ arduino/BQCycler/  Arduino Uno のスケッチ（給電 ON/OFF・BQ27426 の読み出し）
 ├─ assets/            アイコン（icon.svg が元の図。app.ico・icon_*.png は tools/make_icon.py で作る）
 ├─ docs/design/       画面デザイン仕様（DESIGN.md・参照画像・見本 HTML）
 ├─ tools/fake_sdl.py   SDL シミュレータ

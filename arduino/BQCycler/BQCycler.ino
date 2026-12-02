@@ -1,7 +1,8 @@
 // BQCycler: SDL_CycleLogger から USB シリアルで命令を受けて、
 //   ・BQ51013B のワイヤレス給電を ON/OFF する（EN1/EN2 を 2N3904 で駆動）
 //   ・BQ27426（燃料ゲージ）の電圧・平均電流・SOC などを I2C で読む
-// 対象: Arduino Uno R4 WiFi（BQ27426 は Qwiic コネクタ = 3.3V の I2C「Wire1」につなぐ）
+// 対象: Arduino Uno（R4 WiFi・R4 Minima・R3）。BQ27426 は A4（SDA）・A5（SCL）の I2C「Wire」につなぐ
+//       （SDA・SCL は 5.1kΩ で 5V へプルアップ。BQ27426 の SDA・SCL の絶対最大定格は 6V）
 //
 // 配線（README.md の「SDL_CycleLogger」）:
 //   CHG_PIN ─[1kΩ]─ 2N3904 のベース。コレクタは EN1/EN2（3.3V へ 10kΩ でプルアップ）、エミッタは GND
@@ -23,7 +24,7 @@
 
 const int CHG_PIN = 7;            // 2N3904 のベースへ（1kΩ を通して）
 const uint8_t BQ27426_ADDR = 0x55;
-#define GAUGE_WIRE Wire1          // Uno R4 WiFi の Qwiic（3.3V）。A4/A5（5V）を使うときは Wire にする
+#define GAUGE_WIRE Wire           // A4/A5。Uno R4 WiFi の Qwiic コネクタ（3.3V）を使うときは Wire1 にする
 
 // BQ27426 の標準コマンド（2 バイト、リトルエンディアン）
 const uint8_t CMD_TEMPERATURE = 0x02;  // 0.1 K
