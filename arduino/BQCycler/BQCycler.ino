@@ -11,13 +11,15 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.1
+//   *IDN?    → BQCYCLER,1.2
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
 //   READ?    → V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981（mV, mA（充電がプラス）, %, %, mAh, mAh, 0.1K）
-//              SOH は BQ27426 がまだ求めていない（状態が 0）とき -1
-//              読めないときは ERR I2C
+//              SOH は BQ27426 がまだ求めていない（状態が 0）・読めないとき -1
+//              読めないときは ERR I2C <理由> <コマンド>（理由: NACK_ADDR = アドレスに応答なし、NACK_DATA、
+//              BUS = バスエラー、TIMEOUT、SHORT = 2 バイト読めない、E<番号> = その他）例: ERR I2C NACK_ADDR 0x04
+//   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
 // 起動直後は給電を停止にする。PC から命令が来ないあいだは最後の状態を保つ。
 
 #include <Wire.h>
@@ -43,25 +45,73 @@ void setCharge(bool on) {
   digitalWrite(CHG_PIN, on ? HIGH : LOW);
 }
 
+const char *i2cError = "";        // 最後に読めなかった理由（ERR I2C で返す）
+uint8_t i2cErrorCmd = 0;
+char i2cErrorText[8];
+
+// BQ27426 の 2 バイトのコマンドを読む。失敗したら i2cError に理由を入れて false
 bool readWord(uint8_t cmd, uint16_t &value) {
   GAUGE_WIRE.beginTransmission(BQ27426_ADDR);
   GAUGE_WIRE.write(cmd);
-  if (GAUGE_WIRE.endTransmission() != 0) return false;
-  if (GAUGE_WIRE.requestFrom(BQ27426_ADDR, (uint8_t)2) != 2) return false;
+  uint8_t err = GAUGE_WIRE.endTransmission();
+  delayMicroseconds(100);  // BQ27426 は通信と通信の間に 66µs 以上あける
+  i2cErrorCmd = cmd;
+  if (err != 0) {
+    switch (err) {
+      case 2: i2cError = "NACK_ADDR"; break;
+      case 3: i2cError = "NACK_DATA"; break;
+      case 4: i2cError = "BUS"; break;
+      case 5: i2cError = "TIMEOUT"; break;
+      default: snprintf(i2cErrorText, sizeof(i2cErrorText), "E%u", err); i2cError = i2cErrorText;
+    }
+    return false;
+  }
+  uint8_t n = GAUGE_WIRE.requestFrom(BQ27426_ADDR, (uint8_t)2);
+  delayMicroseconds(100);
+  if (n != 2) {
+    while (GAUGE_WIRE.available() > 0) GAUGE_WIRE.read();
+    i2cError = "SHORT";
+    return false;
+  }
   uint8_t lo = GAUGE_WIRE.read();
   uint8_t hi = GAUGE_WIRE.read();
   value = (uint16_t)lo | ((uint16_t)hi << 8);
   return true;
 }
 
+void replyI2cError() {
+  Serial.print("ERR I2C ");
+  Serial.print(i2cError);
+  Serial.print(" 0x");
+  if (i2cErrorCmd < 0x10) Serial.print('0');
+  Serial.println(i2cErrorCmd, HEX);
+}
+
+// I2C バスにいる機器のアドレスを返す（配線の確認用）
+void replyScan() {
+  bool found = false;
+  Serial.print("I2C");
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    GAUGE_WIRE.beginTransmission(addr);
+    if (GAUGE_WIRE.endTransmission() == 0) {
+      Serial.print(" 0x");
+      if (addr < 0x10) Serial.print('0');
+      Serial.print(addr, HEX);
+      found = true;
+    }
+    delayMicroseconds(100);
+  }
+  Serial.println(found ? "" : " NONE");
+}
+
 void replyReading() {
   uint16_t v, i, soc, soh, rm, fcc, t;
   if (!readWord(CMD_VOLTAGE, v) || !readWord(CMD_AVG_CURRENT, i) || !readWord(CMD_SOC, soc) ||
-      !readWord(CMD_SOH, soh) ||
       !readWord(CMD_REMAINING, rm) || !readWord(CMD_FULL, fcc) || !readWord(CMD_TEMPERATURE, t)) {
-    Serial.println("ERR I2C");
+    replyI2cError();
     return;
   }
+  if (!readWord(CMD_SOH, soh)) soh = 0;  // SOH だけ読めないときは -1 を返す（ほかの値は返す）
   Serial.print("V="); Serial.print(v);
   Serial.print(",I="); Serial.print((int16_t)i);
   Serial.print(",SOC="); Serial.print(soc);
@@ -75,7 +125,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.1");
+    Serial.println("BQCYCLER,1.2");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
@@ -86,6 +136,8 @@ void handle(String cmd) {
     Serial.println(chargeOn ? "ON" : "OFF");
   } else if (cmd == "READ?") {
     replyReading();
+  } else if (cmd == "I2C?") {
+    replyScan();
   } else if (cmd.length() > 0) {
     Serial.println("ERR UNKNOWN");
   }

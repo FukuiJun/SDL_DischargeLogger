@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.1"
+IDN = "BQCYCLER,1.2"
 
 
 class FakeArduino:
@@ -35,6 +35,7 @@ class FakeArduino:
         self.standby_ma = standby_ma  # 回路の自己消費（BQ27426 から見て放電の向き）
         self.charge_enabled = False
         self.terminated = False       # 充電が終止電流で止まった（給電を OFF→ON にするまで止まったまま）
+        self.gauge_error = "NACK_ADDR"  # gauge_ok が False のときの ERR I2C の理由
         self.gauge_ok = True          # False にすると READ? に ERR を返す（BQ27426 の配線不良の模擬）
         self.stuck_charge = False     # True にすると給電を止めても充電電流が流れる（EN が効かない故障の模擬）
         self.charge_dead = False      # True にすると給電 ON でも充電されない（EN・コイル・配線の不良の模擬）
@@ -107,7 +108,9 @@ class FakeArduino:
         if cmd == "CHG?":
             return "ON" if self.charge_enabled else "OFF"
         if cmd == "READ?":
-            return self.reading() if self.gauge_ok else "ERR I2C"
+            return self.reading() if self.gauge_ok else f"ERR I2C {self.gauge_error} 0x04"
+        if cmd == "I2C?":
+            return "I2C 0x55" if self.gauge_ok else "I2C NONE"
         return "ERR UNKNOWN"
 
     # ---- サーバ ----

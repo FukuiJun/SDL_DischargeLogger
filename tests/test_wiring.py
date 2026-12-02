@@ -48,6 +48,7 @@ def test_i2c_error_skips_gauge_checks(bench):
     ard.gauge_ok = False
     items, result, _ = run(sdl, a)
     assert items["i2c"].status == NG and "A4（SDA）" in items["i2c"].hint
+    assert "NACK_ADDR" in items["i2c"].detail and "0x55）が応答しません" in items["i2c"].hint
     assert [items[k].status for k in ("voltage", "charge", "charge_stop")] == [SKIP] * 3
     assert items["discharge"].status == WARN  # SDL の電流だけ確かめる
     assert not result.ok and "BQ27426 との通信" in result.summary()
@@ -90,3 +91,13 @@ def test_stop_midway_turns_everything_off(bench):
     assert result.stopped and not result.ok
     assert all(i.status == SKIP for i in result.items[4:])
     assert not ard.charge_enabled and not fake.load_on
+
+
+def test_i2c_hint_by_reason():
+    from wiring_check import i2c_hint
+
+    assert "が応答しません" in i2c_hint("BQ27426 を読めません: I2C NACK_ADDR 0x04", "I2C NONE")
+    assert "0x6B の機器はいますが" in i2c_hint("BQ27426 を読めません: I2C NACK_ADDR 0x04", "I2C 0x6B")
+    assert "LOW のまま" in i2c_hint("BQ27426 を読めません: I2C TIMEOUT 0x04")
+    assert "途中で失敗" in i2c_hint("BQ27426 を読めません: I2C SHORT 0x04", "I2C 0x55")
+    assert "スケッチ 1.2 以降" in i2c_hint("BQ27426 を読めません: I2C")  # 古いスケッチ

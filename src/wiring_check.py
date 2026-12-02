@@ -85,6 +85,26 @@ ITEMS = (
 )
 
 
+I2C_WIRING = "A4（SDA）・A5（SCL）・GND の配線とプルアップ（5.1kΩ を 5V へ）"
+
+
+def i2c_hint(error: str, scan: str = "") -> str:
+    """BQ27426 を読めないときに見るところ。error はスケッチの ERR I2C <理由>、scan は I2C? の応答"""
+    found = scan.split()[1:] if scan else []
+    if found and found != ["NONE"] and "0x55" not in found:
+        return (f"I2C に {'・'.join(found)} の機器はいますが、BQ27426（0x55）がいません。"
+                "BQ27426 の電源（電池）と SDA・SCL の配線を確認してください")
+    if "NACK_ADDR" in error or found == ["NONE"]:
+        return ("BQ27426（0x55）が応答しません。BQ27426 に電池がつながっているか（BAT・VSS）、"
+                f"{I2C_WIRING}、SDA と SCL が入れ替わっていないかを確認してください")
+    if "BUS" in error or "TIMEOUT" in error:
+        return (f"I2C の線が LOW のままか、つながっていません。{I2C_WIRING}、SDA・SCL が GND とショートしていないかを確認してください")
+    if "SHORT" in error or "NACK_DATA" in error:
+        return f"BQ27426 は応答しますが、読み出しが途中で失敗します。{I2C_WIRING}と線の長さを確認してください"
+    return (f"{I2C_WIRING}、BQ27426 の電源（電池がつながっているか）を確認してください。"
+            "スケッチ 1.2 以降を書き込むと、読めない理由が表示されます")
+
+
 class _Stopped(Exception):
     pass
 
@@ -211,8 +231,7 @@ class WiringCheck:
         try:
             g = self.arduino.read_gauge()
         except ArduinoError as e:
-            self._set("i2c", NG, str(e),
-                      "A4（SDA）・A5（SCL）・GND の配線とプルアップ、BQ27426 の電源（電池がつながっているか）を確認してください")
+            self._set("i2c", NG, str(e), i2c_hint(str(e), self._scan()))
             return None
         detail = f"{g.voltage:.3f} V / {g.temperature:.1f} ℃ / SOC {g.soc} %"
         if not (2.0 <= g.voltage <= 5.0) or not (-20 <= g.temperature <= 80):
@@ -220,6 +239,14 @@ class WiringCheck:
             return None
         self._set("i2c", OK, detail)
         return g
+
+    def _scan(self) -> str:
+        """I2C? の応答（スケッチ 1.2 以降。古いスケッチ・失敗なら空）"""
+        try:
+            reply = self.arduino.query("I2C?")
+        except ArduinoError:
+            return ""
+        return reply if reply.upper().startswith("I2C") else ""
 
     def _check_voltage(self, g: GaugeReading) -> bool:
         self._check_stop()
