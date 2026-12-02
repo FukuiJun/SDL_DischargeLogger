@@ -7,7 +7,7 @@
     区間   見るもの
     放電   給電を止めているのに充電電流が流れている：BQ27426 の電流 + SDL の放電電流 > 充電もれの許容
     充電   負荷を OFF にしているのに放電電流が流れている：SDL の電流 > 負荷もれの許容、または BQ27426 が放電を示す
-    両方   電圧が上限を超えた（SDL・BQ27426 の高いほう）／BQ27426 の温度が上限を超えた／
+    両方   電圧が上限以上になった（SDL・BQ27426 の高いほう）／BQ27426 の温度が上限以上になった／
            BQ27426 を読めない状態が gauge_lost 回続いた（通信の途絶）
 Arduino の給電の状態（CHG?）が指示と違うことは cycle_session.py で確かめる（通信が要るため）。
 """
@@ -52,10 +52,10 @@ class AnomalyDetector:
                     "Arduino と BQ27426 の配線を確認してください")
         found: dict[str, str] = {}
         volts = [v for v in (sdl_voltage, gauge.voltage if gauge else None) if v is not None]
-        if volts and max(volts) > lim.max_voltage:
-            found["voltage"] = f"電圧が上限 {lim.max_voltage:.2f} V を超えました（{max(volts):.3f} V）"
-        if gauge is not None and gauge.temperature > lim.max_temp:
-            found["temp"] = f"BQ27426 の温度が上限 {lim.max_temp:g} ℃ を超えました（{gauge.temperature:.1f} ℃）"
+        if volts and max(volts) >= lim.max_voltage:
+            found["voltage"] = f"電圧が上限 {lim.max_voltage:.2f} V 以上になりました（{max(volts):.3f} V）"
+        if gauge is not None and gauge.temperature >= lim.max_temp:
+            found["temp"] = f"BQ27426 の温度が上限 {lim.max_temp:g} ℃ 以上になりました（{gauge.temperature:.1f} ℃）"
         if since_phase_s >= lim.grace_s:
             if phase == PHASE_DISCHARGE and gauge is not None and sdl_current is not None:
                 extra = gauge.current_ma + sdl_current * 1000  # 給電が止まっていれば 0 付近

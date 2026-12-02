@@ -163,7 +163,8 @@ def test_cycle_gauge_error_is_tolerated(bench, tmp_path):
     ard.term_ma = 0
     ard.charge_ma = 1.0
     sdl, a = clients(fake, ard)
-    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0))
+    # 通信の途絶（異常検知）で止まらないよう、途絶とみなす回数を大きくする（取得周期 0.1 秒だと 0.5 秒で 5 回になる）
+    s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0), anomaly_limits=AnomalyLimits(gauge_lost=1000))
     s.start()
     ard.gauge_ok = False
     time.sleep(0.6)
@@ -378,6 +379,13 @@ def test_anomaly_detector_rules():
     assert [d.check("充電", 0, 4.35, 0.0, g(10, v=4.2), 0) for _ in range(3)][-1].startswith("電圧が上限 4.30 V")
     d = AnomalyDetector(AnomalyLimits(), 1.0)
     assert [d.check("放電", 0, 3.7, 1.0, g(-1000, temp=55), 0) for _ in range(3)][-1].startswith("BQ27426 の温度が上限 50")
+    # ちょうど上限の値も異常（画面の「V 以上」「℃ 以上」）。少し下なら異常にしない
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("充電", 0, 4.30, 0.0, g(10, v=4.2), 0) for _ in range(3)][-1].startswith("電圧が上限 4.30 V 以上")
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("放電", 0, 3.7, 1.0, g(-1000, temp=50.0), 0) for _ in range(3)][-1].startswith("BQ27426 の温度が上限 50 ℃ 以上")
+    d = AnomalyDetector(AnomalyLimits(), 1.0)
+    assert [d.check("充電", 0, 4.29, 0.0, g(10, v=4.2, temp=49.9), 0) for _ in range(3)][-1] is None
     # BQ27426 との通信の途絶（5 回）
     d = AnomalyDetector(AnomalyLimits(), 1.0)
     assert d.check("充電", 0, 3.9, 0.0, None, 4) is None
@@ -447,13 +455,13 @@ def test_anomaly_over_voltage_and_temperature(bench, tmp_path):
     s.start()
     fake.voltage_override = 4.5
     r = run_until_finished(s)
-    assert r.end_reason == "異常停止" and r.anomaly.startswith("電圧が上限 4.30 V を超えました")
+    assert r.end_reason == "異常停止" and r.anomaly.startswith("電圧が上限 4.30 V 以上になりました")
     fake.voltage_override = None
     s = CycleSession(sdl, a, tmp_path, cond(charge_done_ma=0), anomaly_limits=FAST)
     s.start()
     ard.temperature_c = 60.0
     r = run_until_finished(s)
-    assert r.end_reason == "異常停止" and r.anomaly.startswith("BQ27426 の温度が上限 50 ℃ を超えました")
+    assert r.end_reason == "異常停止" and r.anomaly.startswith("BQ27426 の温度が上限 50 ℃ 以上になりました")
 
 
 def test_arduino_reset_is_recovered_once(bench, tmp_path):

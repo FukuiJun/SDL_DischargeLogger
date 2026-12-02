@@ -349,12 +349,12 @@ class CycleApp:
         box(cell, self.max_h_var, 60)
         note(cell, "サイクル数")
         box(cell, self.cycles_var, 52)
-        # 異常検知：電圧・温度の上限（ほかの異常は固定のしきい値。README の「異常検知」）
+        # 異常検知：電圧・温度がこの値以上になったら止める（ほかの異常は固定のしきい値。README の「異常検知」）
         cell = row(5, "異常検知")
         box(cell, self.max_v_var, 60)
-        note(cell, "V 以下")
+        note(cell, "V 以上")
         box(cell, self.max_t_var, 52)
-        note(cell, "℃ 以下")
+        note(cell, "℃ 以上")
         # 取得周期は 1・2・5・10 秒から選ぶ（ボタン形式）
         self.interval_segment = Segmented(row(6, "取得周期 [s]"), f, self.interval_var,
                                           [(f"{v:g}", f"{v:g}") for v in cycle_settings.INTERVAL_PRESETS])
