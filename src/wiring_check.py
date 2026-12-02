@@ -85,12 +85,16 @@ ITEMS = (
 )
 
 
+SDA_STUCK_COUNT = 16   # I2C? でこれ以上のアドレスが見つかったら SDA が LOW のまま（ふつうはせいぜい数個）
 I2C_WIRING = "A4（SDA）・A5（SCL）・GND の配線とプルアップ（5.1kΩ を 5V へ）"
 
 
 def i2c_hint(error: str, scan: str = "") -> str:
     """BQ27426 を読めないときに見るところ。error はスケッチの ERR I2C <理由>、scan は I2C? の応答"""
     found = scan.split()[1:] if scan else []
+    if len(found) >= SDA_STUCK_COUNT:  # どのアドレスにも「応答あり」＝ SDA が LOW のまま（本当に応答しているのではない）
+        return (f"I2C の全アドレス（{len(found)} 個）が応答したように見えます。SDA が LOW（0 V）のままです。"
+                "SDA と GND（VSS）のショート・はんだブリッジ、SDA のプルアップ（5.1kΩ を 5V へ）を確認してください")
     if found and found != ["NONE"] and "0x55" not in found:
         return (f"I2C に {'・'.join(found)} の機器はいますが、BQ27426（0x55）がいません。"
                 "BQ27426 の電源（電池）と SDA・SCL の配線を確認してください")
@@ -235,7 +239,10 @@ class WiringCheck:
             return None
         detail = f"{g.voltage:.3f} V / {g.temperature:.1f} ℃ / SOC {g.soc} %"
         if not (2.0 <= g.voltage <= 5.0) or not (-20 <= g.temperature <= 80):
-            self._set("i2c", NG, detail, "読めた値がありえない範囲です。BQ27426 の BAT 端子・電池の接続を確認してください")
+            scan = self._scan()
+            hint = (i2c_hint("", scan) if len(scan.split()[1:]) >= SDA_STUCK_COUNT else
+                    "読めた値がありえない範囲です。BQ27426 の BAT 端子・電池の接続を確認してください")
+            self._set("i2c", NG, detail, hint)
             return None
         self._set("i2c", OK, detail)
         return g

@@ -101,3 +101,5 @@ def test_i2c_hint_by_reason():
     assert "LOW のまま" in i2c_hint("BQ27426 を読めません: I2C TIMEOUT 0x04")
     assert "途中で失敗" in i2c_hint("BQ27426 を読めません: I2C SHORT 0x04", "I2C 0x55")
     assert "スケッチ 1.2 以降" in i2c_hint("BQ27426 を読めません: I2C")  # 古いスケッチ
+    every = "I2C " + " ".join(f"0x{a:02X}" for a in range(1, 127))
+    assert "SDA が LOW（0 V）のまま" in i2c_hint("BQ27426 を読めません: I2C NACK_DATA 0x04", every)
