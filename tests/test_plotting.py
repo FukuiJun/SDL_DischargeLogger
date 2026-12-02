@@ -9,7 +9,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 import plotting
-from theme import C
+from theme import C, GOLDEN
 
 
 def test_decimate_keeps_last_point_and_limit():
@@ -62,8 +62,8 @@ def test_lcd_style():
     labels = [t.get_text() for t in plot.ax_i.get_xticklabels()]
     assert labels == ["0:00", "0:30", "1:00", "1:30 h"]  # 1h×1.2 を 30 分単位で切り上げ
     assert plot.ax_i.get_ylim() == (0.0, 1.5)
-    # 電流グラフは高さ 92px
-    assert abs(plot.ax_i.get_position().height * 360 - 92) < 1
+    # 電圧グラフ : 電流グラフ の高さは黄金比
+    assert plot.ax_v.get_position().height / plot.ax_i.get_position().height == pytest.approx(GOLDEN, rel=1e-3)
 
 
 def test_graph_update_86400_points_within_half_second():

@@ -239,12 +239,11 @@ class CycleApp:
         values.grid(row=2, column=0, sticky="ew", pady=px(8), padx=px(4))
         self.value_labels: dict[str, tk.Label] = {}
         # 数字の大きさは枠の幅に合わせて小さくする（狭い画面で隣の値と重ならないように）
-        #（フォント, 元の大きさ, 列の数, いちばん長い値, 列の間隔）
-        self._value_fonts = [(gui.tkfont.Font(root=self.root, font=f.num_px(size)), px(size), columns, sample, pad)
-                             for size, columns, sample, pad in ((40, 3, "00.000 W", 12),
-                                                                (26, len(GAUGE_CAPTIONS), "-0000 mA", 8))]
-        values.bind("<Configure>", lambda e: self._fit_value_fonts(e.width))
-        big_font, gauge_font = (font for font, *_ in self._value_fonts)
+        # 文字の大きさは 上段 : 下段 = 黄金比
+        self.value_fonts = [gui.FittedFont(self.root, f, theme.NUM_L, 3, "00.000 W", 12),
+                            gui.FittedFont(self.root, f, theme.NUM_M, len(GAUGE_CAPTIONS), "-0000 mA", 8)]
+        values.bind("<Configure>", lambda e: [vf.fit(e.width) for vf in self.value_fonts])
+        big_font, gauge_font = (vf.font for vf in self.value_fonts)
         top = tk.Frame(values, bg=bg)
         top.pack(fill="x")
         for k, key in enumerate(("v", "i", "p")):
@@ -280,7 +279,7 @@ class CycleApp:
             cell = tk.Frame(chips, bg=bg, highlightthickness=1, highlightbackground=border, pady=px(4))
             cell.grid(row=0, column=k, sticky="ew", padx=(0 if k == 0 else px(3), 0 if k == 4 else px(3)))
             tk.Label(cell, text=name, font=f.ui_px(12), bg=bg, fg=C["lcd-label"]).pack()
-            value = tk.Label(cell, text=DASH, font=f.num_px(14), bg=bg, fg=C["lcd-white"])
+            value = tk.Label(cell, text=DASH, font=f.num_px(theme.NUM_S), bg=bg, fg=C["lcd-white"])
             value.pack()
             self.chip_values.append(value)
 
@@ -290,6 +289,7 @@ class CycleApp:
         side = tk.Frame(parent, width=px(SIDE_W), bg=C["panel"], highlightthickness=1,
                         highlightbackground=C["panel-border"])
         side.grid(row=0, column=1, sticky="ns")
+        gui.golden_split(parent, side)
         side.pack_propagate(False)
         body = tk.Frame(side, bg=C["panel"])
         body.pack(fill="both", expand=True, padx=px(18), pady=px(16))
@@ -550,15 +550,6 @@ class CycleApp:
             return
         used = sum(w.winfo_reqwidth() for w in (self.phase_label, self.load_label, self.state_label)) + px(56)
         self.plan_label.configure(text=gui.elide_middle(self._plan_full, width - used, self._plan_font.measure))
-
-    def _fit_value_fonts(self, width: int) -> None:
-        """数字の段の文字の大きさを、いちばん長い値（sample）が 1 列に収まる大きさにする"""
-        for font, full, columns, sample, pad in self._value_fonts:
-            column = (width - px(pad) * (columns - 1)) / columns
-            font.configure(size=-full)
-            need = font.measure(sample)
-            size = full if need <= column else max(int(full * column / need), px(12))
-            font.configure(size=-size)
 
     def _render_values(self) -> None:
         fmt = {"v": display.fmt_voltage, "i": display.fmt_current, "p": display.fmt_power,

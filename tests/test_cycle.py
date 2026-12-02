@@ -267,9 +267,11 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
     assert texts["soh"] == "97 %" and texts["temp"] in ("25.0 ℃", "25.1 ℃") and texts["soc"].endswith(" %")
     ard.soh = -1  # BQ27426 がまだ SOH を求めていない
     assert pump(app.root, lambda: app.values["soh"] is None)
-    app._fit_value_fonts(300)  # 狭い枠では数字を小さくする
-    font, full, columns, sample, pad = app._value_fonts[1]
-    assert -font.cget("size") < full and font.measure(sample) <= 300 / columns
+    gauge = app.value_fonts[1]
+    gauge.fit(300)  # 狭い枠では数字を小さくする
+    assert gauge.size < gauge.full and gauge.font.measure(gauge.sample) <= 300 / gauge.columns
+    gauge.fit(2000)
+    assert gauge.size == gauge.full
     assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_サイクル.csv"
 
 

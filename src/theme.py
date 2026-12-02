@@ -74,6 +74,16 @@ MPL_NUM_FAMILIES = ["Consolas", "DejaVu Sans Mono"]
 # 合わせてこの倍率をかけて描く（ぼやけないように、アプリを高 DPI 対応にしたうえで自分で拡大する）
 SCALE = 1.0
 
+# 黄金比 φ = 1.618…。画面の割り付け（液晶 : 試験条件パネル、電圧グラフ : 電流グラフ）と
+# 数字の大きさの段階（NUM_L → NUM_M → NUM_S。1 段ごとに 1/φ）に使う
+GOLDEN = (1 + 5 ** 0.5) / 2
+NUM_L, NUM_M, NUM_S = 40, 25, 15   # 液晶の数字 1 段目・2 段目・条件チップ [px]
+
+
+def golden_minor(total: float) -> float:
+    """total を黄金比で 2 つに分けたときの小さいほう（total の約 38.2 %）"""
+    return total / GOLDEN ** 2
+
 
 def set_scale(value: float) -> None:
     global SCALE

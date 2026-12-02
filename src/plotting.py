@@ -17,7 +17,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FixedLocator, FuncFormatter
 
-from theme import C, MPL_NUM_FAMILIES, MPL_UI_FAMILIES
+from theme import C, GOLDEN, MPL_NUM_FAMILIES, MPL_UI_FAMILIES, golden_minor
 
 MAX_PLOT_POINTS = 5000
 PNG_SIZE_INCH = (16, 10)  # 100 dpi で 1600×1000 px
@@ -31,7 +31,6 @@ LCD_RIGHT = 2
 LCD_TOP = 22          # 電圧グラフの上（見出し「電圧 [V]」の分）
 LCD_BOTTOM = 20       # 時間軸の目盛り数字の分
 LCD_GAP = 28          # 電圧グラフと電流グラフの間（見出し「電流 [A]」の分）
-LCD_CURRENT_H = 92    # 電流グラフの高さ
 
 # 下段グラフの見出し。CC モードは電流、CP モードは電力（どちらも設定した量）
 LOWER_CURRENT = "電流 [A]"
@@ -276,14 +275,15 @@ class LcdPlot:
         self.update([], [], [], None, None)
 
     def layout(self) -> None:
-        """余白・電流グラフの高さを px で固定し、電圧グラフを残りに伸ばす"""
+        """余白は px で固定し、残りを 電圧グラフ : 電流グラフ = 黄金比 φ : 1 に分ける"""
         # 余白は DESIGN.md の px。figure の dpi が 100 を超える（画面の拡大率）ときはその分広げる
         k = self.figure.dpi / 100
         w, h = self.figure.get_size_inches() * self.figure.dpi / k
         w, h = max(w, 200), max(h, 200)
         left, right = LCD_LEFT / w, 1 - LCD_RIGHT / w
-        v_bottom = (LCD_BOTTOM + LCD_CURRENT_H + LCD_GAP) / h
-        self.ax_i.set_position((left, LCD_BOTTOM / h, right - left, LCD_CURRENT_H / h))
+        current_h = golden_minor(max(h - LCD_TOP - LCD_BOTTOM - LCD_GAP, 40))
+        v_bottom = (LCD_BOTTOM + current_h + LCD_GAP) / h
+        self.ax_i.set_position((left, LCD_BOTTOM / h, right - left, current_h / h))
         self.ax_v.set_position((left, v_bottom, right - left, max(1 - LCD_TOP / h - v_bottom, 0.05)))
 
     def update(self, elapsed: Sequence[float], voltage: Sequence[float], current: Sequence[float],
@@ -354,7 +354,7 @@ def render_png(path: Path, elapsed: Sequence[float], voltage: Sequence[float], c
     setup_fonts()
     fig = Figure(figsize=PNG_SIZE_INCH, dpi=PNG_DPI, facecolor=C["png-bg"])
     FigureCanvasAgg(fig)
-    gs = fig.add_gridspec(2, 1, height_ratios=[2, 1], hspace=0.08)
+    gs = fig.add_gridspec(2, 1, height_ratios=[GOLDEN, 1], hspace=0.08)
     ax_v = fig.add_subplot(gs[0])
     ax_i = fig.add_subplot(gs[1], sharex=ax_v)
     for ax in (ax_v, ax_i):

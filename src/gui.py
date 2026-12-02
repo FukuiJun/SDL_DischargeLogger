@@ -36,6 +36,35 @@ import theme
 import winicon
 from theme import C, Fonts, px
 
+
+def golden_split(middle: tk.Frame, side: tk.Frame) -> None:
+    """液晶（左） : 試験条件パネル（右） の幅を 黄金比 φ : 1 にする（ウィンドウの大きさが変わっても保つ）。
+    ただし試験条件パネルは SIDE_MIN より狭くしない"""
+    def fit(event) -> None:
+        width = max(px(SIDE_MIN), round(theme.golden_minor(event.width - px(LCD_SIDE_GAP))))
+        if int(side.cget("width")) != width:
+            side.configure(width=width)
+    middle.bind("<Configure>", fit, add="+")
+
+
+class FittedFont:
+    """液晶の数字の段の文字。いつもは size の大きさで、いちばん長い値（sample）が 1 列に収まらない
+    狭い枠では収まる大きさまで小さくする（隣の値と重ならないように）"""
+
+    def __init__(self, root, fonts: Fonts, size: int, columns: int, sample: str, pad: int):
+        self.font = tkfont.Font(root=root, font=fonts.num_px(size))
+        self.full, self.columns, self.sample, self.pad = px(size), columns, sample, pad
+
+    def fit(self, width: int) -> None:
+        column = (width - px(self.pad) * (self.columns - 1)) / self.columns
+        self.font.configure(size=-self.full)
+        need = self.font.measure(self.sample)
+        self.font.configure(size=-(self.full if need <= column else max(int(self.full * column / need), px(12))))
+
+    @property
+    def size(self) -> int:
+        return -int(self.font.cget("size"))
+
 log = logging.getLogger("sdl.gui")
 
 APP_TITLE = "SDL_DischargeLogger"
@@ -44,7 +73,9 @@ POLL_MS = 100
 GRAPH_MS = 500
 IDLE_VOLTAGE_INTERVAL = 1.0
 WINDOW_W, WINDOW_H = 1280, 800
-SIDE_W = 400
+SIDE_W = 400      # 試験条件パネルの最初の幅（表示したあとは黄金比で決める。golden_split）
+SIDE_MIN = 360    # 試験条件パネルの最小幅（狭い画面でも入力欄が収まる幅）
+LCD_SIDE_GAP = 16  # 液晶と試験条件パネルの間
 # 接続バーに出す機種の説明（IDN の機種名から）
 MODEL_DESCRIPTIONS = {"SDL1020X-E": "SDL1020X-E 200W DC Electronic Load"}
 
@@ -497,13 +528,16 @@ class App:
         row.bind("<Configure>", lambda _e: self._fit_plan())
         hline(lcd, C["lcd-rule"]).grid(row=1, column=0, sticky="ew")
 
-        # ②-2 数値表示（3 列×2 段、右揃え）
+        # ②-2 数値表示（3 列×2 段、右揃え。文字の大きさは 1 段目 : 2 段目 = 黄金比）
         grid = tk.Frame(lcd, bg=bg)
         grid.grid(row=2, column=0, sticky="ew", pady=px(8), padx=px(4))
+        self.value_fonts = [FittedFont(self.root, f, theme.NUM_L, 3, "00.000 W", 12),
+                            FittedFont(self.root, f, theme.NUM_M, 3, "0000.0 mAh", 12)]
+        grid.bind("<Configure>", lambda e: [vf.fit(e.width) for vf in self.value_fonts])
         self.value_labels: dict[str, tk.Label] = {}
         for k, key in enumerate(("v", "i", "p", "mah", "wh", "elapsed")):
             grid.columnconfigure(k % 3, weight=1, uniform="val")
-            lbl = tk.Label(grid, text=DASH, font=f.num_px(40 if k < 3 else 30), bg=bg, fg=C["lcd-dim"], anchor="e")
+            lbl = tk.Label(grid, text=DASH, font=self.value_fonts[k // 3].font, bg=bg, fg=C["lcd-dim"], anchor="e")
             lbl.grid(row=k // 3, column=k % 3, sticky="ew", padx=(px(12) if k % 3 else 0, 0))
             self.value_labels[key] = lbl
         hline(lcd, C["lcd-rule"]).grid(row=3, column=0, sticky="ew")
@@ -531,7 +565,7 @@ class App:
             name_label = tk.Label(cell, text=name, font=f.ui_px(12), bg=bg, fg=C["lcd-label"])
             name_label.pack()
             self.chip_names.append(name_label)
-            value = tk.Label(cell, text=DASH, font=f.ui_px(14) if name == "メーカー" else f.num_px(14),
+            value = tk.Label(cell, text=DASH, font=f.ui_px(14) if name == "メーカー" else f.num_px(theme.NUM_S),
                              bg=bg, fg=C["lcd-white"])
             value.pack()
             self.chip_values.append(value)
@@ -542,6 +576,7 @@ class App:
         side = tk.Frame(parent, width=px(SIDE_W), bg=C["panel"], highlightthickness=1,
                         highlightbackground=C["panel-border"])
         side.grid(row=0, column=1, sticky="ns")
+        golden_split(parent, side)
         side.pack_propagate(False)
         body = tk.Frame(side, bg=C["panel"])
         body.pack(fill="both", expand=True, padx=px(18), pady=px(16))
