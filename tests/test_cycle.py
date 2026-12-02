@@ -229,6 +229,18 @@ def pump(root, cond_, timeout=15.0):
     return False
 
 
+def new_tk():
+    """tk.Tk() を作る。GitHub Actions の Windows では init.tcl をときどき読めずに失敗するので、少し待って作り直す"""
+    for attempt in range(5):
+        try:
+            return tk.Tk()
+        except tk.TclError:
+            if attempt == 4:
+                raise
+            time.sleep(0.5)
+    raise AssertionError("unreachable")
+
+
 @pytest.fixture
 def cycle_app(monkeypatch):
     import cycle_gui
@@ -236,7 +248,7 @@ def cycle_app(monkeypatch):
     calls = []
     for name in ("showinfo", "showwarning", "showerror", "askyesno"):
         monkeypatch.setattr(cycle_gui.messagebox, name, lambda *a, _n=name, **k: calls.append((_n, a)) or True)
-    root = tk.Tk()
+    root = new_tk()
     app = cycle_gui.CycleApp(root)
     app.dialogs = calls
     yield app
@@ -308,6 +320,7 @@ def test_cycle_gui_wiring_check(cycle_app, bench, monkeypatch):
 @needs_display
 def test_cycle_gui_golden_ratio(cycle_app):
     """SDL_CycleLogger の割り付けは黄金比：液晶 : 試験条件パネル（広げても保つ）、電圧グラフ : 電流グラフ"""
+    import gui
     import theme
 
     app = cycle_app
@@ -319,9 +332,12 @@ def test_cycle_gui_golden_ratio(cycle_app):
         return bezel.winfo_width() / max(side.winfo_width(), 1)
 
     assert pump(app.root, lambda: abs(ratio() - theme.GOLDEN) < 0.02, timeout=3)
-    w0 = side.winfo_width()
-    app.root.geometry("1600x1000")
-    assert pump(app.root, lambda: side.winfo_width() > w0 and abs(ratio() - theme.GOLDEN) < 0.02, timeout=3)
+    # ウィンドウを広げたとき（CI の画面は小さくて実際には広げられないので、広がったという通知を送る）
+    middle = side.master
+    middle.event_generate("<Configure>", width=1560, height=600)
+    assert int(side.cget("width")) == round(theme.golden_minor(1560 - gui.LCD_SIDE_GAP))  # 590
+    middle.event_generate("<Configure>", width=600, height=600)
+    assert int(side.cget("width")) == gui.SIDE_MIN  # 狭すぎるときは最小幅
     heights = [ax.get_position().height for ax in (app.plot.ax_v, app.plot.ax_i)]
     assert heights[0] / heights[1] == pytest.approx(theme.GOLDEN, rel=1e-3)
     assert [vf.full for vf in app.value_fonts] == [theme.NUM_L, theme.NUM_M]
