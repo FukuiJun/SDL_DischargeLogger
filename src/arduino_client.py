@@ -5,7 +5,8 @@ Arduino のスケッチは arduino/BQCycler/BQCycler.ino。命令と応答（改
     CHG ON   → OK      給電を許可（EN1/EN2 を LOW）
     CHG OFF  → OK      給電を停止（EN1/EN2 を HIGH）
     CHG?     → ON / OFF
-    READ?    → V=4061,I=512,SOC=85,RM=1800,FCC=2100,T=2981  （mV, mA, %, mAh, mAh, 0.1K）
+    READ?    → V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981  （mV, mA, %, %, mAh, mAh, 0.1K）
+               SOH は BQ27426 がまだ求めていないとき -1。SOH のない古いスケッチ（1.0）の応答も読める
                BQ27426 を読めないときは ERR <理由>
 電流は充電がプラス、放電がマイナス（BQ27426 の AverageCurrent のまま）。
 
@@ -48,17 +49,20 @@ class GaugeReading:
     remaining: int      # 残容量 [mAh]
     full: int           # 満充電容量 [mAh]
     temperature: float  # [℃]
+    soh: int | None = None  # 劣化度 SOH [%]（BQ27426 がまだ求めていない・古いスケッチは None）
 
 
 def parse_reading(text: str) -> GaugeReading:
-    """'V=4061,I=512,SOC=85,RM=1800,FCC=2100,T=2981' を GaugeReading にする"""
+    """'V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981' を GaugeReading にする"""
     t = text.strip()
     if t.upper().startswith("ERR"):
         raise GaugeError(f"BQ27426 を読めません: {t[3:].strip() or '理由不明'}")
     try:
         d = dict(part.split("=", 1) for part in t.split(","))
+        soh = int(d["SOH"]) if "SOH" in d else -1
         return GaugeReading(voltage=int(d["V"]) / 1000, current_ma=float(int(d["I"])), soc=int(d["SOC"]),
-                            remaining=int(d["RM"]), full=int(d["FCC"]), temperature=round(int(d["T"]) / 10 - 273.15, 1))
+                            remaining=int(d["RM"]), full=int(d["FCC"]), temperature=round(int(d["T"]) / 10 - 273.15, 1),
+                            soh=soh if 0 <= soh <= 100 else None)
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 

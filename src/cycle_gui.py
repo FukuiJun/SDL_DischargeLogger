@@ -71,6 +71,27 @@ def fmt_gauge_current(ma: float) -> str:
     return f"{ma:+.0f} mA" if ma else "0 mA"
 
 
+def fmt_percent(x: float) -> str:
+    return f"{x:.0f} %"
+
+
+def fmt_temperature(c: float) -> str:
+    return f"{c:.1f} ℃"
+
+
+# 下段の BQ27426 の値と見出し（経過時間も同じ段に並べる）
+GAUGE_CAPTIONS = (("gi", "ゲージ電流"), ("soc", "SOC"), ("soh", "SOH"), ("temp", "温度"), ("elapsed", "経過時間"))
+VALUE_KEYS = ("v", "i", "p") + tuple(key for key, _ in GAUGE_CAPTIONS)
+GAUGE_NONE = {"gi": None, "soc": None, "soh": None, "temp": None}
+
+
+def gauge_values(g) -> dict:
+    """BQ27426 の読み（GaugeReading または None）を画面の値にする"""
+    if g is None:
+        return dict(GAUGE_NONE)
+    return {"gi": g.current_ma, "soc": g.soc, "soh": g.soh, "temp": g.temperature}
+
+
 class Pill:
     """接続の状態を出す黒地の小さなラベル（点の色 + 文字）"""
 
@@ -106,7 +127,7 @@ class CycleApp:
         self._alarm: notify.Alarm | None = None
         self._graph_key = None
         self.time_span: float | None = None
-        self.values: dict[str, float | None] = dict.fromkeys(("v", "i", "p", "gi", "soc", "elapsed"))
+        self.values: dict[str, float | None] = dict.fromkeys(VALUE_KEYS)
         self._idle_counts = {"charge": 0, "load": 0}
         self._idle_alert: str | None = None   # 待機中に知らせている異常
         # 異常停止中（異常の内容）。解除するまで負荷 OFF・給電停止を保ち、知らせ直さない
@@ -213,14 +234,32 @@ class CycleApp:
         row.bind("<Configure>", lambda _e: self._fit_plan())
         hline(lcd, C["lcd-rule"]).grid(row=1, column=0, sticky="ew")
 
-        # 上段: SDL の電圧・電流・電力、下段: BQ27426 の電流・SOC、経過時間
-        grid = tk.Frame(lcd, bg=bg)
-        grid.grid(row=2, column=0, sticky="ew", pady=px(8), padx=px(4))
+        # 上段: SDL の電圧・電流・電力、下段: BQ27426 の電流・SOC・SOH・温度、経過時間（小さい見出しつき）
+        values = tk.Frame(lcd, bg=bg)
+        values.grid(row=2, column=0, sticky="ew", pady=px(8), padx=px(4))
         self.value_labels: dict[str, tk.Label] = {}
-        for k, key in enumerate(("v", "i", "p", "gi", "soc", "elapsed")):
-            grid.columnconfigure(k % 3, weight=1, uniform="val")
-            lbl = tk.Label(grid, text=DASH, font=f.num_px(40 if k < 3 else 30), bg=bg, fg=C["lcd-dim"], anchor="e")
-            lbl.grid(row=k // 3, column=k % 3, sticky="ew", padx=(px(12) if k % 3 else 0, 0))
+        # 数字の大きさは枠の幅に合わせて小さくする（狭い画面で隣の値と重ならないように）
+        #（フォント, 元の大きさ, 列の数, いちばん長い値, 列の間隔）
+        self._value_fonts = [(gui.tkfont.Font(root=self.root, font=f.num_px(size)), px(size), columns, sample, pad)
+                             for size, columns, sample, pad in ((40, 3, "00.000 W", 12),
+                                                                (26, len(GAUGE_CAPTIONS), "-0000 mA", 8))]
+        values.bind("<Configure>", lambda e: self._fit_value_fonts(e.width))
+        big_font, gauge_font = (font for font, *_ in self._value_fonts)
+        top = tk.Frame(values, bg=bg)
+        top.pack(fill="x")
+        for k, key in enumerate(("v", "i", "p")):
+            top.columnconfigure(k, weight=1, uniform="val")
+            lbl = tk.Label(top, text=DASH, font=big_font, bg=bg, fg=C["lcd-dim"], anchor="e")
+            lbl.grid(row=0, column=k, sticky="ew", padx=(px(12) if k else 0, 0))
+            self.value_labels[key] = lbl
+        bottom = tk.Frame(values, bg=bg)
+        bottom.pack(fill="x", pady=(px(4), 0))
+        for k, (key, caption) in enumerate(GAUGE_CAPTIONS):
+            bottom.columnconfigure(k, weight=1, uniform="gauge")
+            tk.Label(bottom, text=caption, font=f.ui_px(12), bg=bg, fg=C["lcd-label"], anchor="e").grid(
+                row=0, column=k, sticky="ew", padx=(px(8) if k else 0, 0))
+            lbl = tk.Label(bottom, text=DASH, font=gauge_font, bg=bg, fg=C["lcd-dim"], anchor="e")
+            lbl.grid(row=1, column=k, sticky="ew", padx=(px(8) if k else 0, 0))
             self.value_labels[key] = lbl
         hline(lcd, C["lcd-rule"]).grid(row=3, column=0, sticky="ew")
 
@@ -512,9 +551,19 @@ class CycleApp:
         used = sum(w.winfo_reqwidth() for w in (self.phase_label, self.load_label, self.state_label)) + px(56)
         self.plan_label.configure(text=gui.elide_middle(self._plan_full, width - used, self._plan_font.measure))
 
+    def _fit_value_fonts(self, width: int) -> None:
+        """数字の段の文字の大きさを、いちばん長い値（sample）が 1 列に収まる大きさにする"""
+        for font, full, columns, sample, pad in self._value_fonts:
+            column = (width - px(pad) * (columns - 1)) / columns
+            font.configure(size=-full)
+            need = font.measure(sample)
+            size = full if need <= column else max(int(full * column / need), px(12))
+            font.configure(size=-size)
+
     def _render_values(self) -> None:
         fmt = {"v": display.fmt_voltage, "i": display.fmt_current, "p": display.fmt_power,
-               "gi": fmt_gauge_current, "soc": lambda x: f"{x:.0f} %", "elapsed": display.fmt_elapsed}
+               "gi": fmt_gauge_current, "soc": fmt_percent, "soh": fmt_percent, "temp": fmt_temperature,
+               "elapsed": display.fmt_elapsed}
         for key, label in self.value_labels.items():
             value = self.values[key]
             if value is None:
@@ -560,7 +609,7 @@ class CycleApp:
         if self.arduino is not None:
             client, self.arduino = self.arduino, None
             threading.Thread(target=client.close, daemon=True).start()
-            self._set_values(gi=None, soc=None)
+            self._set_values(**GAUGE_NONE)
             self.message("Arduino を切断しました")
             self._after_connection_change()
             return
@@ -636,9 +685,9 @@ class CycleApp:
             if arduino is not None:
                 try:
                     g = arduino.read_gauge()
-                    values.update(gi=g.current_ma, soc=g.soc)
+                    values.update(gauge_values(g))
                 except ArduinoError:
-                    values.update(gi=None, soc=None)
+                    values.update(GAUGE_NONE)
                 try:
                     values["_charge_on"] = arduino.charge_state()
                     if locked and values["_charge_on"]:  # 異常停止中：給電が ON に戻っていたら OFF にし直す
@@ -800,8 +849,7 @@ class CycleApp:
 
     def _on_sample(self, s) -> None:
         g = s.gauge
-        self._set_values(v=s.voltage, i=s.current, p=s.power, gi=g.current_ma if g else None,
-                         soc=g.soc if g else None, elapsed=s.elapsed)
+        self._set_values(v=s.voltage, i=s.current, p=s.power, elapsed=s.elapsed, **gauge_values(g))
 
     def _on_phase(self, phase: str) -> None:
         self._refresh()

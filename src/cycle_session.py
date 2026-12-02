@@ -51,9 +51,9 @@ RECONNECT_ATTEMPTS = 10
 RECONNECT_INTERVAL = 1.0
 
 COLUMNS = ["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]", "電力量[Wh]",
-           "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "残容量[mAh]", "満充電容量[mAh]", "温度[℃]"]
+           "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]", "満充電容量[mAh]", "温度[℃]"]
 CYCLE_COLUMNS = ["サイクル", "充電時間[s]", "充電完了", "充電量[mAh]", "放電時間[s]", "放電容量[mAh]", "電力量[Wh]",
-                 "放電後SOC[%]", "満充電容量[mAh]"]
+                 "放電後SOC[%]", "SOH[%]", "満充電容量[mAh]"]
 
 
 class CycleStartError(Exception):
@@ -88,6 +88,7 @@ class CycleRecord:
     discharge_mah: float | None = None
     discharge_wh: float | None = None
     end_soc: int | None = None
+    soh: int | None = None
     full: int | None = None
 
     def row(self) -> list[str]:
@@ -96,7 +97,7 @@ class CycleRecord:
         return [str(self.cycle), num(self.charge_s, ".0f"), self.charge_end,
                 f"{self.charge_mah:.1f}" if self.charge_s is not None else "", num(self.discharge_s, ".0f"),
                 num(self.discharge_mah, ".1f"), num(self.discharge_wh, ".3f"), num(self.end_soc, "d"),
-                num(self.full, "d")]
+                num(self.soh, "d"), num(self.full, "d")]
 
 
 @dataclass(frozen=True)
@@ -121,8 +122,9 @@ class CycleSample:
                 it or ("" if self.current is None else f"{self.current:.4f}"),
                 pt or ("" if self.power is None else f"{self.power:.4f}"),
                 f"{self.mah:.3f}", f"{self.wh:.4f}",
-                *(("", "", "", "", "", "") if g is None else
-                  (f"{g.voltage:.3f}", f"{g.current_ma:.0f}", str(g.soc), str(g.remaining), str(g.full),
+                *(("",) * 7 if g is None else
+                  (f"{g.voltage:.3f}", f"{g.current_ma:.0f}", str(g.soc), "" if g.soh is None else str(g.soh),
+                   str(g.remaining), str(g.full),
                    f"{g.temperature:.1f}"))]
 
 
@@ -358,7 +360,7 @@ class CycleSession:
         r.discharge_s = time.monotonic() - self.phase_start
         r.discharge_mah, r.discharge_wh = self._integrator.mah, self._integrator.wh
         g = self.latest.gauge if self.latest else None
-        r.end_soc, r.full = (g.soc, g.full) if g else (None, None)
+        r.end_soc, r.soh, r.full = (g.soc, g.soh, g.full) if g else (None, None, None)
         log.info("%d サイクル目の放電完了 %.1fmAh", self.cycle, r.discharge_mah)
         self.cycle += 1
         if self.final_charging and not self.cond.final_charge:

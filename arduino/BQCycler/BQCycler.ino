@@ -14,7 +14,8 @@
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
-//   READ?    → V=4061,I=512,SOC=85,RM=1800,FCC=2100,T=2981（mV, mA（充電がプラス）, %, mAh, mAh, 0.1K）
+//   READ?    → V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981（mV, mA（充電がプラス）, %, %, mAh, mAh, 0.1K）
+//              SOH は BQ27426 がまだ求めていない（状態が 0）とき -1
 //              読めないときは ERR I2C
 // 起動直後は給電を停止にする。PC から命令が来ないあいだは最後の状態を保つ。
 
@@ -31,6 +32,7 @@ const uint8_t CMD_REMAINING = 0x0C;    // mAh
 const uint8_t CMD_FULL = 0x0E;         // mAh
 const uint8_t CMD_AVG_CURRENT = 0x10;  // mA（符号つき）
 const uint8_t CMD_SOC = 0x1C;          // %
+const uint8_t CMD_SOH = 0x20;          // 下位バイト: SOH [%]、上位バイト: 状態（0 = まだ求めていない）
 
 bool chargeOn = false;
 String line;
@@ -52,8 +54,9 @@ bool readWord(uint8_t cmd, uint16_t &value) {
 }
 
 void replyReading() {
-  uint16_t v, i, soc, rm, fcc, t;
+  uint16_t v, i, soc, soh, rm, fcc, t;
   if (!readWord(CMD_VOLTAGE, v) || !readWord(CMD_AVG_CURRENT, i) || !readWord(CMD_SOC, soc) ||
+      !readWord(CMD_SOH, soh) ||
       !readWord(CMD_REMAINING, rm) || !readWord(CMD_FULL, fcc) || !readWord(CMD_TEMPERATURE, t)) {
     Serial.println("ERR I2C");
     return;
@@ -61,6 +64,7 @@ void replyReading() {
   Serial.print("V="); Serial.print(v);
   Serial.print(",I="); Serial.print((int16_t)i);
   Serial.print(",SOC="); Serial.print(soc);
+  Serial.print(",SOH="); Serial.print((soh >> 8) == 0 ? -1 : (int)(soh & 0xFF));
   Serial.print(",RM="); Serial.print(rm);
   Serial.print(",FCC="); Serial.print(fcc);
   Serial.print(",T="); Serial.println(t);
@@ -70,7 +74,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.0");
+    Serial.println("BQCYCLER,1.1");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");

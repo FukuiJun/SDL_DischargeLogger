@@ -49,6 +49,9 @@ def test_parse_reading():
     r = arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981")
     assert (r.voltage, r.current_ma, r.soc, r.remaining, r.full) == (4.061, -512, 85, 1800, 2100)
     assert r.temperature == pytest.approx(24.95, abs=0.06)  # 0.1 K → ℃（小数 1 桁）
+    assert r.soh is None  # SOH のない古いスケッチ（1.0）の応答
+    assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981").soh == 97
+    assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981").soh is None
     with pytest.raises(GaugeError):
         arduino_client.parse_reading("ERR I2C")
     with pytest.raises(arduino_client.ArduinoError):
@@ -103,19 +106,21 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     rows = read_csv(r.csv_path)
     d = {row[0]: row[1:] for row in rows if row}
     assert d["終了理由"] == ["完了"] and d["サイクル数"] == ["2"] and d["最後に充電"] == ["する"]
-    assert d["Arduino"] == ["BQCYCLER,1.0"] and d["備考"] == ["メモ"]
+    assert d["Arduino"] == ["BQCYCLER,1.1"] and d["備考"] == ["メモ"]
     assert "メーカー" not in d and "満充電電圧[V]" not in d  # SDL_CycleLogger では選ばない
     i = rows.index(["サイクル結果"])
     assert rows[i + 1][:3] == ["サイクル", "充電時間[s]", "充電完了"]
     assert [row[0] for row in rows[i + 2:i + 5]] == ["1", "2", "最後の充電"]
     head = rows.index(["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]",
-                       "電力量[Wh]", "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "残容量[mAh]", "満充電容量[mAh]",
-                       "温度[℃]"])
+                       "電力量[Wh]", "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]",
+                       "満充電容量[mAh]", "温度[℃]"])
     data = rows[head + 1:]
     assert {row[3] for row in data} == {"充電", "放電"}
     assert {row[2] for row in data} == {"1", "2", "3"}
     charge = [row for row in data if row[3] == "充電"]
     assert float(charge[0][10]) > 0  # 充電中の BQ27426 の電流はプラス
+    assert {row[12] for row in data} == {"97"} and float(data[0][15]) == pytest.approx(25.0, abs=0.11)  # SOH・温度
+    assert rows[i + 1][7:10] == ["放電後SOC[%]", "SOH[%]", "満充電容量[mAh]"] and rows[i + 2][8] == "97"
     assert r.png_path.exists() and not s.paths["partial"].exists()
 
 
@@ -172,7 +177,7 @@ def test_cycle_gauge_error_is_tolerated(bench, tmp_path):
     s.request_stop()
     r = s.wait(10)
     rows = read_csv(r.csv_path)
-    assert any(len(row) == 15 and row[3] == "充電" and row[10] == "" for row in rows)
+    assert any(len(row) == 16 and row[3] == "充電" and row[10] == "" for row in rows)
 
 
 def test_nice_current_axis():
@@ -258,6 +263,13 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
     assert pump(app.root, lambda: app.arduino is not None)
     assert app.state_label["text"] == "待機中" and app.onoff_btn.enabled
     assert pump(app.root, lambda: app.values["soc"] is not None)  # 待機中も BQ27426 を読む
+    texts = {k: app.value_labels[k]["text"] for k in ("soc", "soh", "temp")}
+    assert texts["soh"] == "97 %" and texts["temp"] in ("25.0 ℃", "25.1 ℃") and texts["soc"].endswith(" %")
+    ard.soh = -1  # BQ27426 がまだ SOH を求めていない
+    assert pump(app.root, lambda: app.values["soh"] is None)
+    app._fit_value_fonts(300)  # 狭い枠では数字を小さくする
+    font, full, columns, sample, pad = app._value_fonts[1]
+    assert -font.cget("size") < full and font.measure(sample) <= 300 / columns
     assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_サイクル.csv"
 
 

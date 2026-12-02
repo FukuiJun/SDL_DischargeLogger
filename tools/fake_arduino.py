@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.0"
+IDN = "BQCYCLER,1.1"
 
 
 class FakeArduino:
@@ -38,6 +38,7 @@ class FakeArduino:
         self.gauge_ok = True          # False にすると READ? に ERR を返す（BQ27426 の配線不良の模擬）
         self.stuck_charge = False     # True にすると給電を止めても充電電流が流れる（EN が効かない故障の模擬）
         self.temperature_c = 25.0     # BQ27426 の温度 [℃]
+        self.soh = 97                 # BQ27426 の SOH [%]（-1 はまだ求めていない）
         self.silent = False
         self.commands: list[str] = []
         self._lock = threading.Lock()
@@ -84,7 +85,7 @@ class FakeArduino:
             voltage = ocv(self.soc) + current / 1000 * self.resistance
             remaining = s.remaining_mah
             full = s.capacity_mah
-        return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},"
+        return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},SOH={self.soh},"
                 f"RM={round(remaining)},FCC={round(full)},T={round((self.temperature_c + 273.15) * 10)}")
 
     # ---- 命令 ----
