@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.3
+//   *IDN?    → BQCYCLER,1.4
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -20,6 +20,8 @@
 //              読めないときは ERR I2C <理由> <コマンド>（理由: NACK_ADDR = アドレスに応答なし、NACK_DATA、
 //              BUS = バスエラー、TIMEOUT、SHORT = 2 バイト読めない、E<番号> = その他）例: ERR I2C NACK_ADDR 0x04
 //   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
+//   STAT?    → RETRY=<回数>   BQ27426 を読み直した回数（起動してからの合計。通信の調子を見る用）
+//   READ? は 1 つの値につき 3 回まで読み直す（それでも読めないときだけ ERR I2C）
 // 起動直後は給電を停止にする。PC から命令が来ないあいだは最後の状態を保つ。
 
 // I2C の方式: GAUGE_SOFT_I2C が 1 なら SDA・SCL ピンを直接動かして通信する（ソフトウェア I2C）。
@@ -155,8 +157,8 @@ bool fail(const char *reason) {
   return false;
 }
 
-// BQ27426 の 2 バイトのコマンドを読む。失敗したら i2cError に理由を入れて false
-bool readWord(uint8_t cmd, uint16_t &value) {
+// BQ27426 の 2 バイトのコマンドを 1 回読む。失敗したら i2cError に理由を入れて false
+bool readWordOnce(uint8_t cmd, uint16_t &value) {
   i2cErrorCmd = cmd;
   if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
   uint8_t r = i2cWrite(BQ27426_ADDR << 1);
@@ -191,8 +193,8 @@ uint8_t gaugeProbe(uint8_t addr) {
   return GAUGE_WIRE.endTransmission();
 }
 
-// BQ27426 の 2 バイトのコマンドを読む。失敗したら i2cError に理由を入れて false
-bool readWord(uint8_t cmd, uint16_t &value) {
+// BQ27426 の 2 バイトのコマンドを 1 回読む。失敗したら i2cError に理由を入れて false
+bool readWordOnce(uint8_t cmd, uint16_t &value) {
   GAUGE_WIRE.beginTransmission(BQ27426_ADDR);
   GAUGE_WIRE.write(cmd);
   uint8_t err = GAUGE_WIRE.endTransmission();
@@ -221,6 +223,24 @@ bool readWord(uint8_t cmd, uint16_t &value) {
   return true;
 }
 #endif
+
+// 読めなかったら少し待って読み直す（BQ27426 は内部の処理中に返事をしないことがある。雑音で 1 回失敗することもある）
+const int READ_TRIES = 3;
+uint16_t retryCount = 0;   // 読み直した回数（STAT? で返す。起動してからの合計）
+
+bool readWord(uint8_t cmd, uint16_t &value) {
+  for (int k = 0; k < READ_TRIES; k++) {
+    if (k > 0) {
+      retryCount++;
+#if GAUGE_SOFT_I2C
+      i2cRecover();
+#endif
+      delay(5);
+    }
+    if (readWordOnce(cmd, value)) return true;
+  }
+  return false;
+}
 
 void replyI2cError() {
   Serial.print("ERR I2C ");
@@ -267,7 +287,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.3");
+    Serial.println("BQCYCLER,1.4");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
@@ -280,6 +300,9 @@ void handle(String cmd) {
     replyReading();
   } else if (cmd == "I2C?") {
     replyScan();
+  } else if (cmd == "STAT?") {
+    Serial.print("RETRY=");
+    Serial.println(retryCount);
   } else if (cmd.length() > 0) {
     Serial.println("ERR UNKNOWN");
   }
