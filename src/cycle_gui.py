@@ -109,6 +109,8 @@ class CycleApp:
         self.values: dict[str, float | None] = dict.fromkeys(("v", "i", "p", "gi", "soc", "elapsed"))
         self._idle_counts = {"charge": 0, "load": 0}
         self._idle_alert: str | None = None   # 待機中に知らせている異常
+        # 異常停止中（異常の内容）。解除するまで負荷 OFF・給電停止を保ち、知らせ直さない
+        self.anomaly_lock: str | None = None
 
         root.title(APP_TITLE)
         root.configure(bg=C["chassis"])
@@ -474,10 +476,12 @@ class CycleApp:
             text, color = "開始しています…", C["lcd-white"]
         elif s == STOPPING:
             text, color = "停止しています…", C["lcd-white"]
+        elif s == DONE and self.anomaly_lock:
+            text, color = "● 異常停止中（負荷 OFF・給電停止を保持）", C["lcd-warn"]
         elif s == DONE and self.result is not None:
             reason = self.result.end_reason
-            if reason == END_REASON_ANOMALY:
-                text, color = "● 異常停止（負荷 OFF・給電停止）", C["lcd-warn"]
+            if reason == END_REASON_ANOMALY:  # 異常停止を解除したあと
+                text, color = "異常停止（解除済み）", C["lcd-white"]
             else:
                 text, color = ("完了" if reason == END_REASON_DONE else f"完了: {reason}"), C["lcd-white"]
         elif not self.ready:
@@ -614,12 +618,21 @@ class CycleApp:
     def _monitor_loop(self, sdl, arduino, stop: threading.Event) -> None:
         while not stop.is_set():
             values = {}
+            locked = self.anomaly_lock is not None
+            reasserted = []
             if sdl is not None:
                 try:
                     m = sdl.measure()
                     values.update(v=m.voltage, i=m.current, p=m.power)
                 except SDLError:
                     values.update(v=None, i=None, p=None)
+                if locked:  # 異常停止中：負荷が ON に戻っていたら OFF にし直す
+                    try:
+                        if sdl.load_state():
+                            sdl.set_load(False)
+                            reasserted.append("負荷")
+                    except SDLError:
+                        pass
             if arduino is not None:
                 try:
                     g = arduino.read_gauge()
@@ -628,8 +641,13 @@ class CycleApp:
                     values.update(gi=None, soc=None)
                 try:
                     values["_charge_on"] = arduino.charge_state()
+                    if locked and values["_charge_on"]:  # 異常停止中：給電が ON に戻っていたら OFF にし直す
+                        arduino.set_charge(False)
+                        values["_charge_on"] = False
+                        reasserted.append("給電")
                 except ArduinoError:
                     values["_charge_on"] = None
+            values["_reasserted"] = reasserted
             if not stop.is_set():
                 self.ui_queue.put((self._on_idle_values, (stop, values)))
             stop.wait(IDLE_INTERVAL)
@@ -638,11 +656,19 @@ class CycleApp:
         if stop.is_set() or self.running:
             return
         charge_on = values.pop("_charge_on", None)
+        reasserted = values.pop("_reasserted", [])
         self._set_values(**values)
+        if reasserted and self.anomaly_lock:
+            text = f"異常停止中のため、ON に戻っていた{'・'.join(reasserted)}を OFF にし直しました"
+            log.warning(text)
+            self.message(text, "warn")
         self._watch_idle(values.get("i"), values.get("gi"), charge_on)
 
     def _watch_idle(self, sdl_current, gauge_ma, charge_on) -> None:
-        """試験していないあいだも、給電を止めているのに充電電流・負荷 OFF なのに放電電流が流れていないか見る"""
+        """試験していないあいだも、給電を止めているのに充電電流・負荷 OFF なのに放電電流が流れていないか見る。
+        異常停止中は、異常を一度知らせてあるので知らせ直さない"""
+        if self.anomaly_lock:
+            return
         lim = AnomalyLimits()
         found = {"charge": charge_on is False and gauge_ma is not None and gauge_ma > lim.leak_charge_ma,
                  "load": sdl_current is not None and sdl_current > lim.leak_load_a}
@@ -716,6 +742,14 @@ class CycleApp:
         if self.state not in (IDLE, DONE) or not self.ready or self._saving:
             return
         self._stop_alarm()
+        if self.anomaly_lock:
+            question = (f"異常を検知して止まっています。\n\n{self.anomaly_lock}\n\n"
+                        "原因を取り除きましたか？異常停止を解除して試験を始めますか？")
+            if not messagebox.askyesno(APP_TITLE, question, icon="warning", default="no"):
+                self.message("異常停止中のままにしました（負荷 OFF・給電停止を保持）", "warn")
+                return
+            log.warning("異常停止を解除: %s", self.anomaly_lock)
+            self.anomaly_lock = None
         try:
             cond = self.read_conditions()
         except InputError as e:
@@ -782,6 +816,10 @@ class CycleApp:
 
     def _on_finished(self, result) -> None:
         self.result = result
+        if result.end_reason == END_REASON_ANOMALY:
+            # 知らせるのはこの 1 回。解除するまで負荷 OFF・給電停止を保つ（待機中の見張りが 1 秒ごとに確かめる）
+            self.anomaly_lock = result.anomaly or END_REASON_ANOMALY
+            log.error("異常停止中にします: %s", self.anomaly_lock)
         self._set_state(DONE)
         self._draw_graph(force=True)
         self._start_monitor()

@@ -484,11 +484,31 @@ def test_cycle_gui_anomaly_stop_is_shown(cycle_app, bench, tmp_path):
         assert pump(app.root, lambda: app.state == "running")
         ard.gauge_ok = False
         assert pump(app.root, lambda: app.state == "done", timeout=30)
-        assert app.state_label["text"] == "● 異常停止（負荷 OFF・給電停止）"
+        assert app.state_label["text"] == "● 異常停止中（負荷 OFF・給電停止を保持）"
+        assert app.anomaly_lock and "通信が途絶えました" in app.anomaly_lock
         assert "異常を検知して止めました" in app.message_var.get()
-        assert any(name == "showerror" and "通信が途絶えました" in args[1] for name, args in app.dialogs)
-        assert alarms and alarms[-1] == app_notify.ALERT
+        assert [n for n, args in app.dialogs if n == "showerror" and "通信が途絶えました" in args[1]] == ["showerror"]
+        assert alarms == [app_notify.ALERT]  # 知らせるのは 1 回
         assert not ard.charge_enabled and not fake.load_on
+        # 異常停止中は、負荷・給電が ON に戻っても OFF にし直す（知らせ直さない）
+        ard.gauge_ok = True
+        fake.load_on = True
+        ard.charge_enabled = True
+        assert pump(app.root, lambda: not fake.load_on and not ard.charge_enabled, timeout=10)
+        assert pump(app.root, lambda: "OFF にし直しました" in app.message_var.get(), timeout=5)
+        assert alarms == [app_notify.ALERT]
+        # 再開するには確認がいる。「いいえ」なら異常停止中のまま
+        monkey_answers = [False, True]
+        cycle_gui.messagebox.askyesno = lambda *a, **k: app.dialogs.append(("askyesno", a)) or monkey_answers.pop(0)
+        app.onoff_btn.invoke()
+        assert app.anomaly_lock and app.state == "done"
+        assert "通信が途絶えました" in app.dialogs[-1][1][1]
+        app.onoff_btn.invoke()  # 「はい」で解除して開始
+        assert app.anomaly_lock is None
+        assert pump(app.root, lambda: app.state == "running")
+        app.on_stop()
+        assert pump(app.root, lambda: app.state == "done", timeout=20)
+        assert app.anomaly_lock is None  # 手動停止は異常停止中にしない
     finally:
         app_notify.start_alarm = orig
 
