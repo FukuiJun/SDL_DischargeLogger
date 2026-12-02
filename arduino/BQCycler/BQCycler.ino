@@ -1,7 +1,7 @@
 // BQCycler: SDL_CycleLogger から USB シリアルで命令を受けて、
 //   ・BQ51013B のワイヤレス給電を ON/OFF する（EN1/EN2 を 2N3904 で駆動）
 //   ・BQ27426（燃料ゲージ）の電圧・平均電流・SOC などを I2C で読む
-// 対象: Arduino Uno（R4 WiFi・R4 Minima・R3）。BQ27426 は A4（SDA）・A5（SCL）の I2C「Wire」につなぐ
+// 対象: Arduino Uno（R4 WiFi・R4 Minima・R3）。BQ27426 は SDA（A4）・SCL（A5）ピンにつなぐ
 //       （SDA・SCL は 5.1kΩ で 5V へプルアップ。BQ27426 の SDA・SCL の絶対最大定格は 6V）
 //
 // 配線（README.md の「SDL_CycleLogger」）:
@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.2
+//   *IDN?    → BQCYCLER,1.3
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -22,11 +22,18 @@
 //   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
 // 起動直後は給電を停止にする。PC から命令が来ないあいだは最後の状態を保つ。
 
+// I2C の方式: GAUGE_SOFT_I2C が 1 なら SDA・SCL ピンを直接動かして通信する（ソフトウェア I2C）。
+//   Arduino UNO R4 の Wire では BQ27426 が応答しない例があったため、こちらを標準にする（R3 でも動く）。
+//   0 にすると Wire（GAUGE_WIRE）を使う。
+#define GAUGE_SOFT_I2C 1
+
 #include <Wire.h>
 
 const int CHG_PIN = 7;            // 2N3904 のベースへ（1kΩ を通して）
 const uint8_t BQ27426_ADDR = 0x55;
-#define GAUGE_WIRE Wire           // A4/A5。Uno R4 WiFi の Qwiic コネクタ（3.3V）を使うときは Wire1 にする
+#define GAUGE_WIRE Wire           // GAUGE_SOFT_I2C が 0 のとき。Uno R4 WiFi の Qwiic（3.3V）なら Wire1
+const int SDA_P = A4;             // GAUGE_SOFT_I2C が 1 のとき。SDA ピンと同じ信号
+const int SCL_P = A5;             // SCL ピンと同じ信号
 
 // BQ27426 の標準コマンド（2 バイト、リトルエンディアン）
 const uint8_t CMD_TEMPERATURE = 0x02;  // 0.1 K
@@ -48,6 +55,141 @@ void setCharge(bool on) {
 const char *i2cError = "";        // 最後に読めなかった理由（ERR I2C で返す）
 uint8_t i2cErrorCmd = 0;
 char i2cErrorText[8];
+
+#if GAUGE_SOFT_I2C
+// ---- ソフトウェア I2C（約 25kHz。SDA・SCL は外付けのプルアップで HIGH にし、LOW のときだけ出力する）----
+const unsigned long STRETCH_LIMIT_US = 50000;  // BQ27426 が SCL を LOW に保つ（クロックストレッチ）のを待つ上限
+
+void lineHigh(int p) { pinMode(p, INPUT); }
+void lineLow(int p) { digitalWrite(p, LOW); pinMode(p, OUTPUT); }
+void half() { delayMicroseconds(20); }
+
+// SCL を離して HIGH になるのを待つ（BQ27426 が SCL を引き延ばすことがある）。時間切れなら false
+bool sclHigh() {
+  lineHigh(SCL_P);
+  unsigned long t0 = micros();
+  while (digitalRead(SCL_P) == LOW) {
+    if (micros() - t0 > STRETCH_LIMIT_US) return false;
+  }
+  return true;
+}
+
+bool i2cStart() {
+  lineHigh(SDA_P);
+  if (!sclHigh()) return false;
+  half();
+  if (digitalRead(SDA_P) == LOW) return false;  // SDA が LOW のまま
+  lineLow(SDA_P); half();
+  lineLow(SCL_P); half();
+  return true;
+}
+
+void i2cStop() {
+  lineLow(SDA_P); half();
+  sclHigh(); half();
+  lineHigh(SDA_P); half();
+}
+
+// 1 バイト送る。戻り値 0: 相手の返事あり、1: 返事なし、2: SCL の時間切れ
+uint8_t i2cWrite(uint8_t b) {
+  for (int i = 7; i >= 0; i--) {
+    if (b & (1 << i)) lineHigh(SDA_P); else lineLow(SDA_P);
+    half();
+    if (!sclHigh()) return 2;
+    half();
+    lineLow(SCL_P);
+  }
+  lineHigh(SDA_P); half();
+  if (!sclHigh()) return 2;
+  half();
+  bool ack = digitalRead(SDA_P) == LOW;
+  lineLow(SCL_P); half();
+  return ack ? 0 : 1;
+}
+
+// 1 バイト受け取る。ack が true なら続けて読む（返事を返す）、false なら最後のバイト
+bool i2cRead(uint8_t &b, bool ack) {
+  b = 0;
+  lineHigh(SDA_P);
+  for (int i = 0; i < 8; i++) {
+    half();
+    if (!sclHigh()) return false;
+    half();
+    b = (b << 1) | (digitalRead(SDA_P) == HIGH ? 1 : 0);
+    lineLow(SCL_P);
+  }
+  if (ack) lineLow(SDA_P); else lineHigh(SDA_P);
+  half();
+  if (!sclHigh()) return false;
+  half();
+  lineLow(SCL_P);
+  lineHigh(SDA_P); half();
+  return true;
+}
+
+// 止まった相手を戻す（SDA が LOW のままなら SCL を 9 回動かしてからストップ）
+void i2cRecover() {
+  lineHigh(SDA_P);
+  lineHigh(SCL_P);
+  for (int i = 0; i < 9 && digitalRead(SDA_P) == LOW; i++) {
+    lineLow(SCL_P); half(); half();
+    lineHigh(SCL_P); half(); half();
+  }
+  i2cStop();
+}
+
+void gaugeBegin() { i2cRecover(); }
+
+// アドレスだけ呼ぶ（I2C? 用）。0: 返事あり
+uint8_t gaugeProbe(uint8_t addr) {
+  if (!i2cStart()) { i2cRecover(); return 4; }
+  uint8_t r = i2cWrite(addr << 1);
+  i2cStop();
+  return r == 0 ? 0 : 2;
+}
+
+bool fail(const char *reason) {
+  i2cError = reason;
+  i2cStop();
+  delayMicroseconds(100);
+  return false;
+}
+
+// BQ27426 の 2 バイトのコマンドを読む。失敗したら i2cError に理由を入れて false
+bool readWord(uint8_t cmd, uint16_t &value) {
+  i2cErrorCmd = cmd;
+  if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
+  uint8_t r = i2cWrite(BQ27426_ADDR << 1);
+  if (r == 1) return fail("NACK_ADDR");
+  if (r == 2) return fail("TIMEOUT");
+  r = i2cWrite(cmd);
+  if (r == 1) return fail("NACK_DATA");
+  if (r == 2) return fail("TIMEOUT");
+  i2cStop();
+  delayMicroseconds(100);  // BQ27426 は通信と通信の間に 66µs 以上あける
+  if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
+  r = i2cWrite((BQ27426_ADDR << 1) | 1);
+  if (r == 1) return fail("NACK_ADDR");
+  if (r == 2) return fail("TIMEOUT");
+  uint8_t lo, hi;
+  if (!i2cRead(lo, true) || !i2cRead(hi, false)) return fail("TIMEOUT");
+  i2cStop();
+  delayMicroseconds(100);
+  value = (uint16_t)lo | ((uint16_t)hi << 8);
+  return true;
+}
+
+#else
+// ---- Wire（Arduino の I2C 機能）----
+void gaugeBegin() {
+  GAUGE_WIRE.begin();
+  GAUGE_WIRE.setClock(100000);
+}
+
+uint8_t gaugeProbe(uint8_t addr) {
+  GAUGE_WIRE.beginTransmission(addr);
+  return GAUGE_WIRE.endTransmission();
+}
 
 // BQ27426 の 2 バイトのコマンドを読む。失敗したら i2cError に理由を入れて false
 bool readWord(uint8_t cmd, uint16_t &value) {
@@ -78,6 +220,7 @@ bool readWord(uint8_t cmd, uint16_t &value) {
   value = (uint16_t)lo | ((uint16_t)hi << 8);
   return true;
 }
+#endif
 
 void replyI2cError() {
   Serial.print("ERR I2C ");
@@ -92,8 +235,7 @@ void replyScan() {
   bool found = false;
   Serial.print("I2C");
   for (uint8_t addr = 1; addr < 127; addr++) {
-    GAUGE_WIRE.beginTransmission(addr);
-    if (GAUGE_WIRE.endTransmission() == 0) {
+    if (gaugeProbe(addr) == 0) {
       Serial.print(" 0x");
       if (addr < 0x10) Serial.print('0');
       Serial.print(addr, HEX);
@@ -125,7 +267,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.2");
+    Serial.println("BQCYCLER,1.3");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
@@ -147,8 +289,7 @@ void setup() {
   pinMode(CHG_PIN, OUTPUT);
   setCharge(false);  // 起動直後は給電を止める
   Serial.begin(115200);
-  GAUGE_WIRE.begin();
-  GAUGE_WIRE.setClock(100000);
+  gaugeBegin();
 }
 
 void loop() {

@@ -253,7 +253,8 @@ SDL1020X-E ──LAN── PC ──USB── Arduino Uno ──EN1/EN2── BQ
 2. 配線
    - Arduino の **D7** ─[1kΩ]─ 2N3904 のベース。コレクタは EN1・EN2（2 本まとめて 3.3V へ 10kΩ でプルアップ）、エミッタは GND（BQ51013B の PGND と共通）
    - BQ27426 の SDA を **A4**、SCL を **A5**、VSS（電池のマイナス）を Arduino の **GND** へ。SDA・SCL はそれぞれ 5.1kΩ で 5V へプルアップ
-     （BQ27426 の SDA・SCL の絶対最大定格は 6V。Uno R4 WiFi の Qwiic コネクタ（3.3V）を使うときは、スケッチの `GAUGE_WIRE` を `Wire1` にする）
+     （BQ27426 の SDA・SCL の絶対最大定格は 6V。スケッチ 1.3 からは SDA・SCL ピンを直接動かして通信する（ソフトウェア I2C）。
+     Arduino UNO R4 の I2C 機能（Wire）では BQ27426 が応答しない例があったため。Wire を使うときはスケッチの `GAUGE_SOFT_I2C` を 0 にする）
    - **プルアップの 3.3V と Arduino の電源は PC の USB から取る**（BQ51013B の出力から取らない。また、Arduino の電源が落ちると EN が LOW に戻り、放電中でも給電が再開します）
 3. `SDL_CycleLogger.exe` を起動し、SDL の IP と Arduino の COM ポートを選んでそれぞれ［接続］
 
@@ -335,7 +336,7 @@ CSV は 1 本で、試験情報・備考のあとに **サイクル結果**（�
 ### Arduino との通信（USB シリアル 115200bps、1 行ずつ）
 | PC → Arduino | 応答 |
 |---|---|
-| `*IDN?` | `BQCYCLER,1.2` |
+| `*IDN?` | `BQCYCLER,1.3` |
 | `CHG ON` / `CHG OFF` | `OK`（給電の許可／停止） |
 | `CHG?` | `ON` / `OFF` |
 | `READ?` | `V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981`（mV・mA・%・%・mAh・mAh・0.1K。SOH は BQ27426 の StateOfHealth（0x20）で、まだ求めていないときは -1。読めないときは `ERR I2C <理由> <コマンド>`（理由: `NACK_ADDR` 応答なし・`BUS`・`TIMEOUT`・`SHORT` など）） |

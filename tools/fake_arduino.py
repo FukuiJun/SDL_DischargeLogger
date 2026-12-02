@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.2"
+IDN = "BQCYCLER,1.3"
 
 
 class FakeArduino:
