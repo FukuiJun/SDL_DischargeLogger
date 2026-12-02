@@ -28,6 +28,7 @@ import power
 import recorder
 import settings as settings_mod
 import theme
+import wiring_check
 from arduino_client import ArduinoClient, ArduinoError
 from anomaly import AnomalyLimits
 from cycle_session import (END_REASON_ANOMALY, END_REASON_DONE, PHASE_CHARGE, PHASE_DISCHARGE, CycleConditions,
@@ -36,6 +37,7 @@ from display import DASH
 from gui import BoxEntry, FlatButton, InputError, LcdCanvas, LoadKey, Segmented, hline, parse_number, try_number
 from sdl_client import CONNECT_ERROR_MESSAGE, SDLClient, SDLError
 from theme import C, Fonts, px
+from wiring_dialog import WiringDialog
 
 log = logging.getLogger("sdl.cycle.gui")
 
@@ -132,6 +134,7 @@ class CycleApp:
         self._idle_alert: str | None = None   # 待機中に知らせている異常
         # 異常停止中（異常の内容）。解除するまで負荷 OFF・給電停止を保ち、知らせ直さない
         self.anomaly_lock: str | None = None
+        self.wiring: WiringDialog | None = None   # 開いている配線チェックの画面
 
         root.title(APP_TITLE)
         root.configure(bg=C["chassis"])
@@ -401,7 +404,8 @@ class CycleApp:
         self.onoff_btn = LoadKey(bar, f, self.on_onoff)
         self.csv_btn = FlatButton(bar, f, "CSV保存", self.on_save_csv, "primary", **opts)
         self.graph_btn = FlatButton(bar, f, "グラフ保存", self.on_save_graph, "akane", **opts)
-        for k, b in enumerate((self.onoff_btn, self.csv_btn, self.graph_btn)):
+        self.wiring_btn = FlatButton(bar, f, "配線チェック", self.on_wiring_check, **opts)
+        for k, b in enumerate((self.onoff_btn, self.csv_btn, self.graph_btn, self.wiring_btn)):
             b.frame.pack(side="left", padx=(px(16) if k == 0 else px(12), 0))
         tk.Label(bar, text="横軸", font=f.ui_px(13), bg=C["panel"], fg=C["text-sub"]).pack(
             side="left", padx=(px(20), px(6)))
@@ -478,6 +482,7 @@ class CycleApp:
                            lit=running)
         self.csv_btn.set_enabled(s == DONE and has_data and not self._saving)
         self.graph_btn.set_enabled(s == DONE and has_data and not self._saving)
+        self.wiring_btn.set_enabled(self.ready and s in (IDLE, DONE) and not self._saving and self.wiring is None)
 
         # 条件チップ
         cur = try_number(self.current_var.get(), settings_mod.CURRENT_RANGE)
@@ -778,6 +783,41 @@ class CycleApp:
         else:
             self.on_start()
 
+    # ================================================================== 配線チェック
+    def on_wiring_check(self) -> None:
+        if self.state not in (IDLE, DONE) or not self.ready or self._saving or self.wiring is not None:
+            return
+        self.wiring = WiringDialog(self.root, self.fonts, self.ui_queue, self._begin_wiring, self._end_wiring,
+                                   self._on_wiring_closed, test_current=wiring_check.TEST_CURRENT)
+        self._refresh()
+
+    def _on_wiring_closed(self) -> None:
+        self.wiring = None
+        self._refresh()
+
+    def _begin_wiring(self, on_update):
+        """［チェック開始］：充電・放電を少し行うので、異常停止中なら解除を確かめ、待機中の表示を止める"""
+        if not self.ready or self.state not in (IDLE, DONE):
+            return None
+        if self.anomaly_lock:
+            question = (f"異常を検知して止まっています。\n\n{self.anomaly_lock}\n\n"
+                        "配線チェックでは充電と放電を少し行います。異常停止を解除してチェックを始めますか？")
+            if not messagebox.askyesno(APP_TITLE, question, icon="warning", default="no", parent=self.wiring.win):
+                return None
+            log.warning("配線チェックのため異常停止を解除: %s", self.anomaly_lock)
+            self.anomaly_lock = None
+        cutoff = try_number(self.cutoff_var.get(), settings_mod.CUTOFF_RANGE) or self.settings.cutoff
+        max_v = try_number(self.max_v_var.get(), cycle_settings.MAX_VOLTAGE_RANGE) or self.settings.max_voltage
+        self._stop_monitor()
+        self._idle_counts = {"charge": 0, "load": 0}
+        self.message("配線チェック中です（充電・放電を少し行います）")
+        return wiring_check.WiringCheck(self.sdl, self.arduino, cutoff=cutoff, max_voltage=max_v,
+                                        on_update=on_update)
+
+    def _end_wiring(self, result) -> None:
+        self.message(result.summary(), "info" if result.ok else "warn" if result.stopped else "error")
+        self._after_connection_change()  # 待機中の表示を再開
+
     def on_start(self) -> None:
         if self.state not in (IDLE, DONE) or not self.ready or self._saving:
             return
@@ -1039,6 +1079,10 @@ class CycleApp:
         s.sound = self.sound_var.get()
 
     def on_close(self) -> None:
+        if self.wiring is not None and self.wiring.running:  # 配線チェックを止めてから（負荷 OFF・給電 OFF）
+            self.wiring.on_start_stop()
+            self.message("配線チェックを止めています。終わってから閉じてください", "warn")
+            return
         if self.running:
             if self.state == STOPPING:
                 return

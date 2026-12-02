@@ -277,6 +277,35 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
 
 
 @needs_display
+def test_cycle_gui_wiring_check(cycle_app, bench, monkeypatch):
+    """［配線チェック］：両方つながると押せる。画面で開始すると全項目を確かめ、結果をメッセージ欄にも出す"""
+    import wiring_check
+
+    monkeypatch.setattr(wiring_check, "POLL", 0.05)
+    fake, ard = bench
+    app = cycle_app
+    assert not app.wiring_btn.enabled
+    app.host_var.set("127.0.0.1")
+    app.port_var.set(str(fake.port))
+    app.ard_port_var.set(ard.url)
+    app.on_connect_sdl()
+    app.on_connect_arduino()
+    assert pump(app.root, lambda: app.ready and app.wiring_btn.enabled)
+    ard.load_bypass = True  # SDL を BQ27426 のセンス抵抗の外につないだ配線ミス
+    app.wiring_btn.invoke()
+    dialog = app.wiring
+    assert dialog is not None and not app.wiring_btn.enabled
+    dialog.start_btn.invoke()
+    assert pump(app.root, lambda: dialog.result is not None, timeout=60)
+    status = {i.key: i.status for i in dialog.result.items}
+    assert status["discharge"] == wiring_check.NG and status["charge"] == wiring_check.OK
+    assert "NG 1 件" in app.message_var.get()
+    assert not fake.load_on and not ard.charge_enabled
+    dialog.close_btn.invoke()
+    assert pump(app.root, lambda: app.wiring is None and app.wiring_btn.enabled)
+
+
+@needs_display
 def test_cycle_gui_golden_ratio(cycle_app):
     """SDL_CycleLogger の割り付けは黄金比：液晶 : 試験条件パネル（広げても保つ）、電圧グラフ : 電流グラフ"""
     import theme

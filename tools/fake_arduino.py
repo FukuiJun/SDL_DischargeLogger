@@ -37,6 +37,8 @@ class FakeArduino:
         self.terminated = False       # 充電が終止電流で止まった（給電を OFF→ON にするまで止まったまま）
         self.gauge_ok = True          # False にすると READ? に ERR を返す（BQ27426 の配線不良の模擬）
         self.stuck_charge = False     # True にすると給電を止めても充電電流が流れる（EN が効かない故障の模擬）
+        self.charge_dead = False      # True にすると給電 ON でも充電されない（EN・コイル・配線の不良の模擬）
+        self.load_bypass = False      # True にすると BQ27426 が SDL の放電電流を見ない（SDL を電池寄りにつないだ模擬）
         self.temperature_c = 25.0     # BQ27426 の温度 [℃]
         self.soh = 97                 # BQ27426 の SOH [%]（-1 はまだ求めていない）
         self.silent = False
@@ -55,7 +57,7 @@ class FakeArduino:
 
     def _charge_current(self) -> float:
         """いまの充電電流 [mA]（給電 OFF・充電終了なら 0）"""
-        if not (self.charge_enabled or self.stuck_charge) or self.terminated:
+        if not (self.charge_enabled or self.stuck_charge) or self.terminated or (self.charge_dead and not self.stuck_charge):
             return 0.0
         soc = self.soc
         if soc < self.cv_soc or self.cv_soc >= 1.0:
@@ -79,7 +81,7 @@ class FakeArduino:
         self._advance()
         s = self.sdl
         with s._lock:
-            load_ma = s._actual_current() * 1000
+            load_ma = 0.0 if self.load_bypass else s._actual_current() * 1000
             charge = self._charge_current()
             current = charge - load_ma - self.standby_ma
             voltage = ocv(self.soc) + current / 1000 * self.resistance
