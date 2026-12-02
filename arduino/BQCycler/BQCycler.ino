@@ -10,7 +10,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.0
+//   *IDN?    → BQCYCLER,1.1
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
