@@ -365,7 +365,7 @@ SDL_DischargeLogger/        # リポジトリ直下
 │   ├─ display.py / theme.py  # 表示書式・色とフォント
 │   ├─ settings.py / paths.py / applog.py  # 設定・パス・ログ
 │   └─ cli.py            # GUI なしで動かす CLI（動作確認用）
-├─ assets/               # アプリのアイコン（app.ico・PNG・SVG）
+├─ assets/               # アプリのアイコン（DischargeLogger: app.ico・icon_*.png・icon.svg ／ CycleLogger: cycle.ico・cycle_icon_*.png・cycle_icon.svg）
 ├─ docs/
 │   └─ design/
 │       ├─ DESIGN.md                # 画面デザイン仕様（案A）

@@ -111,6 +111,8 @@ class Pill:
 
 
 class CycleApp:
+    ICON = "cycle"   # アイコンの名前（paths.ICONS）。SDL_DischargeLogger とは別の図
+
     def __init__(self, root: tk.Tk):
         self.root = root
         theme.set_scale(gui.screen_scale(root))

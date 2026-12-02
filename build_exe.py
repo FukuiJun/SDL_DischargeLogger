@@ -16,27 +16,30 @@ import PyInstaller.__main__
 
 ROOT = Path(__file__).resolve().parent
 EXE_NAME = "SDL_DischargeLogger"
-# (exe の名前, エントリポイント, 入れないモジュール)。SDL_DischargeLogger はシリアル通信を使わない
-APPS = [(EXE_NAME, "main.py", ["serial"]), ("SDL_CycleLogger", "cycle_main.py", [])]
+# (exe の名前, エントリポイント, 入れないモジュール, アイコン (ico, PNG の接頭辞))。
+# SDL_DischargeLogger はシリアル通信を使わない。アイコンは src/paths.py の ICONS と同じ名前にする
+APPS = [(EXE_NAME, "main.py", ["serial"], ("app.ico", "icon_")),
+        ("SDL_CycleLogger", "cycle_main.py", [], ("cycle.ico", "cycle_icon_"))]
 EXCLUDES = ["PyQt5", "PyQt6", "PySide2", "PySide6", "wx", "gi", "IPython", "jupyter", "notebook",
             "pytest", "scipy", "pandas", "sphinx"]
 
 
-def build(name: str, entry: str, excludes: list[str]) -> None:
+def build(name: str, entry: str, excludes: list[str], icon: tuple[str, str]) -> None:
+    ico, prefix = icon
     ext = ".exe" if sys.platform == "win32" else ""
     dist = ROOT / "dist"
     args = [
         str(ROOT / "src" / entry),
         "--onedir", "--windowed", "--noconfirm", "--clean",
         "--name", name,
-        "--icon", str(ROOT / "assets" / "app.ico"),
+        "--icon", str(ROOT / "assets" / ico),
         "--paths", str(ROOT / "src"),
         "--distpath", str(dist),
         "--workpath", str(ROOT / "build"),
         "--specpath", str(ROOT / "build"),
     ]
     # ウィンドウのアイコン用（exe の中の assets フォルダに入れる）
-    for asset in ["app.ico"] + [f"icon_{n}.png" for n in (16, 32, 48, 256)]:
+    for asset in [ico] + [f"{prefix}{n}.png" for n in (16, 32, 48, 256)]:
         args += ["--add-data", f"{ROOT / 'assets' / asset}{os.pathsep}assets"]
     for mod in EXCLUDES + excludes:
         args += ["--exclude-module", mod]
@@ -49,8 +52,8 @@ def build(name: str, entry: str, excludes: list[str]) -> None:
 
 
 def main() -> int:
-    for name, entry, excludes in APPS:
-        build(name, entry, excludes)
+    for name, entry, excludes, icon in APPS:
+        build(name, entry, excludes, icon)
     return 0
 
 

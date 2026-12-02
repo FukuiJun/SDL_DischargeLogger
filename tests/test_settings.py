@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 import settings
 
 
@@ -35,18 +37,31 @@ def test_broken_or_out_of_range_values_fall_back(app_dir):
     assert settings.load().host == "192.168.10.2"
 
 
-def test_icon_files():
-    """アイコン（デザイン案B）：exe 用の ico に 16〜256 px、ウィンドウ用の PNG がある"""
+@pytest.mark.parametrize("app", ["app", "cycle"])
+def test_icon_files(app):
+    """アイコン（DischargeLogger・CycleLogger）：exe 用の ico に 16〜256 px、ウィンドウ用の PNG がある"""
     from PIL import Image
 
     import paths
 
-    ico = paths.icon_ico()
+    ico = paths.icon_ico(app)
     assert ico.exists()
     sizes = Image.open(ico).info["sizes"]
     assert {(16, 16), (32, 32), (48, 48), (256, 256)} <= set(sizes)
-    for p in paths.icon_pngs():
+    for p in paths.icon_pngs(app):
         assert p.exists(), p
+
+
+def test_cycle_icon_differs_from_discharge():
+    """CycleLogger は DischargeLogger と別のアイコン（循環の矢印）を使う"""
+    from PIL import Image
+
+    import paths
+
+    assert paths.icon_ico("cycle") != paths.icon_ico()
+    a = Image.open(paths.icon_pngs()[0]).convert("RGBA")
+    b = Image.open(paths.icon_pngs("cycle")[0]).convert("RGBA")
+    assert a.tobytes() != b.tobytes()
 
 
 def test_options_default_on_and_saved(app_dir):

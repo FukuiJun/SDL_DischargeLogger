@@ -387,6 +387,8 @@ def screen_scale(root: tk.Tk) -> float:
 
 
 class App:
+    ICON = "app"   # アイコンの名前（paths.ICONS）
+
     def __init__(self, root: tk.Tk):
         self.root = root
         theme.set_scale(screen_scale(root))
@@ -435,12 +437,14 @@ class App:
         """
         self._icon_images = []
         self._win_icons = None
+        ico = paths.icon_ico(self.ICON)
         try:
             if sys.platform == "win32":
-                if paths.icon_ico().exists():
-                    self.root.iconbitmap(str(paths.icon_ico()))
+                if ico.exists():
+                    self.root.iconbitmap(str(ico))
                 return
-            self._icon_images = [tk.PhotoImage(master=self.root, file=str(p)) for p in paths.icon_pngs() if p.exists()]
+            self._icon_images = [tk.PhotoImage(master=self.root, file=str(p))
+                                 for p in paths.icon_pngs(self.ICON) if p.exists()]
             if self._icon_images:
                 self.root.iconphoto(True, *self._icon_images)
         except tk.TclError as e:
@@ -1570,7 +1574,7 @@ class App:
     def _apply_taskbar_icon(self) -> None:
         """Windows：タイトルバー（小）とタスクバー・Alt+Tab（大）の両方にアプリのアイコンを設定する"""
         if sys.platform == "win32":
-            self._win_icons = winicon.apply(self.root, paths.icon_ico())
+            self._win_icons = winicon.apply(self.root, paths.icon_ico(self.ICON))
 
     def _after_shown(self) -> None:
         self._apply_taskbar_icon()

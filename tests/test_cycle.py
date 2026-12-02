@@ -1,6 +1,7 @@
 """SDL_CycleLogger（充電と放電のサイクル試験）：Arduino 通信・サイクルの進行・保存・設定・画面"""
 
 import csv
+import sys
 import time
 
 import pytest
@@ -256,6 +257,40 @@ def cycle_app(monkeypatch):
         root.destroy()
     except tk.TclError:
         pass
+
+
+@needs_display
+def test_cycle_gui_uses_cycle_icon(monkeypatch):
+    """SDL_CycleLogger のウィンドウ・タスクバーには CycleLogger 用のアイコン（cycle）を使う"""
+    import cycle_gui
+    import gui
+    import paths
+
+    asked = []
+    for name in ("icon_ico", "icon_pngs"):
+        orig = getattr(paths, name)
+        monkeypatch.setattr(paths, name, lambda app="app", _o=orig: asked.append(app) or _o(app))
+    root = new_tk()
+    try:
+        app = cycle_gui.CycleApp(root)
+        if sys.platform == "win32":
+            gui.App._apply_taskbar_icon(app)   # タスクバー用（_after_shown と同じ呼び方）
+        assert asked and set(asked) == {"cycle"}
+        if sys.platform != "win32":
+            assert len(app._icon_images) == 4
+    finally:
+        root.destroy()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows だけ")
+def test_cycle_taskbar_icon_is_set_on_windows(cycle_app):
+    """CycleLogger でも、タスクバー（大）とタイトルバー（小）の両方にアイコンが設定される"""
+    import winicon
+
+    cycle_app.root.update()
+    cycle_app._after_shown()
+    assert cycle_app._win_icons is not None
+    assert winicon.current(cycle_app.root) == cycle_app._win_icons
 
 
 @needs_display

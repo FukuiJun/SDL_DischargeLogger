@@ -143,6 +143,44 @@ jobs:
             Start-Sleep -Milliseconds 20
           }
           Write-Host ("SDL_CycleLogger の起動時間: {0:N2}秒" -f $sw.Elapsed.TotalSeconds)
+          Start-Sleep -Seconds 1
+
+          # アイコン（CycleLogger 用の循環矢印）を撮影して Artifacts（titlebar）に保存する。
+          # タスクバー用の大きいアイコンが設定され、矢印のオレンジの画素があるかを確かめる
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinC {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+          }
+          "@
+          $h = [WinC]::FindWindow([NullString]::Value, "SDL_CycleLogger")
+          if ($h -eq [IntPtr]::Zero) { $p.Refresh(); $h = $p.MainWindowHandle }
+          if ($h -eq [IntPtr]::Zero) { throw "SDL_CycleLogger のウィンドウが見つかりません" }
+          [WinC]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Milliseconds 500
+          New-Item -ItemType Directory -Force -Path shots | Out-Null
+          $r = New-Object WinC+RECT
+          [WinC]::GetWindowRect($h, [ref]$r) | Out-Null
+          $bmp = New-Object System.Drawing.Bitmap 420, 60
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+          $bmp.Save((Join-Path (Get-Location) "shots\cycle_titlebar.png"))
+          $big = [WinC]::SendMessage($h, 0x7F, [IntPtr]1, [IntPtr]0)
+          if ($big -eq [IntPtr]::Zero) { throw "SDL_CycleLogger：タスクバー用の大きいアイコンが設定されていません" }
+          $ib = [System.Drawing.Icon]::FromHandle($big).ToBitmap()
+          $ib.Save((Join-Path (Get-Location) "shots\cycle_taskbar_icon.png"))
+          $orange = 0
+          for ($x = 0; $x -lt $ib.Width; $x++) { for ($y = 0; $y -lt $ib.Height; $y++) {
+            $c = $ib.GetPixel($x, $y)
+            if ($c.A -gt 128 -and $c.R -gt 200 -and $c.G -gt 90 -and $c.G -lt 200 -and $c.B -lt 110) { $orange++ }
+          } }
+          Write-Host "SDL_CycleLogger のタスクバー用アイコン（$($ib.Width)x$($ib.Height)）のオレンジの画素: $orange"
+          if ($orange -lt 10) { throw "SDL_CycleLogger のアイコンが循環矢印になっていません（shots/cycle_taskbar_icon.png を参照）" }
           taskkill /PID $p.Id /T /F | Out-Null
 
       - uses: actions/upload-artifact@v4
