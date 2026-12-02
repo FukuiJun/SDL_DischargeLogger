@@ -277,6 +277,38 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
 
 
 @needs_display
+def test_cycle_gui_golden_ratio(cycle_app):
+    """SDL_CycleLogger の割り付けは黄金比：液晶 : 試験条件パネル（広げても保つ）、電圧グラフ : 電流グラフ"""
+    import theme
+
+    app = cycle_app
+    app.root.geometry("1280x800")
+    side = app.note_text.master.master
+    bezel = app.canvas.get_tk_widget().master.master
+
+    def ratio() -> float:
+        return bezel.winfo_width() / max(side.winfo_width(), 1)
+
+    assert pump(app.root, lambda: abs(ratio() - theme.GOLDEN) < 0.02, timeout=3)
+    w0 = side.winfo_width()
+    app.root.geometry("1600x1000")
+    assert pump(app.root, lambda: side.winfo_width() > w0 and abs(ratio() - theme.GOLDEN) < 0.02, timeout=3)
+    heights = [ax.get_position().height for ax in (app.plot.ax_v, app.plot.ax_i)]
+    assert heights[0] / heights[1] == pytest.approx(theme.GOLDEN, rel=1e-3)
+    assert [vf.full for vf in app.value_fonts] == [theme.NUM_L, theme.NUM_M]
+
+
+def test_cycle_png_golden_ratio(tmp_path):
+    """PNG も 電圧グラフ : 電流グラフ = 黄金比（SDL_DischargeLogger の PNG は 2 : 1 のまま）"""
+    import theme
+
+    fig = cycle_plotting.render_png(tmp_path / "c.png", [0, 1, 2], [4.0, 3.9, 3.8], [4.0, 3.9, 3.8],
+                                    [-100, -100, -100], 3.0, 0.1, ["t"])
+    ax_v, ax_i = fig.axes[:2]
+    assert ax_v.get_position().height / ax_i.get_position().height == pytest.approx(theme.GOLDEN, rel=1e-3)
+
+
+@needs_display
 def test_cycle_gui_run_to_done(cycle_app, bench, tmp_path):
     fake, ard = bench
     app = cycle_app

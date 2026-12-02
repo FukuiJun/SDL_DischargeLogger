@@ -14,7 +14,7 @@ from typing import Sequence
 from matplotlib.ticker import FixedLocator, FuncFormatter
 
 import plotting
-from theme import C
+from theme import C, GOLDEN
 
 LOWER = "電流 [mA]（充電 +／放電 −）"
 
@@ -62,6 +62,8 @@ def _finish_axes(ax_v, ax_i, t, v, gv, gi, cutoff, set_current) -> None:
 class CycleLcdPlot(plotting.LcdPlot):
     """画面の 2 段グラフ（plotting.LcdPlot に BQ27426 の電圧と上下対称の電流軸を足したもの）"""
 
+    golden = True  # 電圧グラフ : 電流グラフ = 黄金比
+
     def __init__(self, figure):
         super().__init__(figure)
         (self.ax_v._sdl_gauge,) = self.ax_v.plot([], [], color=C["lcd-white"], linewidth=1.0, alpha=0.75)
@@ -88,4 +90,4 @@ def render_png(path: Path, t: Sequence[float], v: Sequence[float], gv: Sequence[
         ax_v.legend([ax_v._sdl_line, ax_v._sdl_gauge], ["SDL", "BQ27426"], loc="upper right", fontsize=11)
 
     return plotting.render_png(path, t, v, gi, cutoff, None, title_lines, markers=markers, lower=LOWER,
-                               before_save=add)
+                               before_save=add, upper_ratio=GOLDEN)  # 電圧 : 電流 = 黄金比

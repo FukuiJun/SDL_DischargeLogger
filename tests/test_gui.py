@@ -473,28 +473,18 @@ def test_partial_file_notice_at_startup(dialogs, tmp_path, app_dir):
         root.destroy()
 
 
-def test_side_panel_golden_ratio_when_enlarged(make_app):
-    """D-AC-05：液晶 : 試験条件パネル の幅はいつも黄金比。ウィンドウを広げると両方とも伸びる"""
-    import gui
-    import theme
-
+def test_side_panel_fixed_width_when_enlarged(make_app):
+    """D-AC-05：ウィンドウを広げるとグラフが伸び、試験条件パネルは幅 400 のまま"""
     app = make_app()
     app.root.update()
     side = app.note_text.master.master
-    bezel = app.canvas.get_tk_widget().master.master
     graph = app.canvas.get_tk_widget()
-
-    def ratio() -> float:
-        return bezel.winfo_width() / side.winfo_width()  # 間の 16px は除いて分ける
-
-    pump(app.root, lambda: abs(ratio() - theme.GOLDEN) < 0.02, timeout=3)
     w0, g0 = side.winfo_width(), graph.winfo_width()
-    assert abs(ratio() - theme.GOLDEN) < 0.02 and w0 > gui.SIDE_MIN
     app.root.geometry("1600x1000")
     app.root.update()
-    pump(app.root, lambda: graph.winfo_width() > g0 and side.winfo_width() > w0, timeout=3)
-    assert side.winfo_width() > w0 and graph.winfo_width() > g0
-    assert abs(ratio() - theme.GOLDEN) < 0.02
+    pump(app.root, lambda: graph.winfo_width() > g0, timeout=3)
+    assert side.winfo_width() == w0 == 400
+    assert graph.winfo_width() > g0
 
 
 def test_window_title(make_app):
@@ -541,7 +531,7 @@ def test_scaled_layout(make_app, monkeypatch):
         app = make_app()
         app.root.update()
         side = app.note_text.master.master
-        assert side.winfo_width() >= 540  # 最小幅 360 の 1.5 倍
+        assert side.winfo_reqwidth() == 600 or side.winfo_width() == 600
         assert app.figure.dpi == 150
         assert app.fonts.ui_px(20, True)[1] == -30
     finally:

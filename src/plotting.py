@@ -17,7 +17,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FixedLocator, FuncFormatter
 
-from theme import C, GOLDEN, MPL_NUM_FAMILIES, MPL_UI_FAMILIES, golden_minor
+from theme import C, MPL_NUM_FAMILIES, MPL_UI_FAMILIES, golden_minor
 
 MAX_PLOT_POINTS = 5000
 PNG_SIZE_INCH = (16, 10)  # 100 dpi で 1600×1000 px
@@ -31,6 +31,7 @@ LCD_RIGHT = 2
 LCD_TOP = 22          # 電圧グラフの上（見出し「電圧 [V]」の分）
 LCD_BOTTOM = 20       # 時間軸の目盛り数字の分
 LCD_GAP = 28          # 電圧グラフと電流グラフの間（見出し「電流 [A]」の分）
+LCD_CURRENT_H = 92    # 電流グラフの高さ（SDL_DischargeLogger。SDL_CycleLogger は黄金比で決める）
 
 # 下段グラフの見出し。CC モードは電流、CP モードは電力（どちらも設定した量）
 LOWER_CURRENT = "電流 [A]"
@@ -274,14 +275,16 @@ class LcdPlot:
         self.layout()
         self.update([], [], [], None, None)
 
+    golden = False  # True: 電圧グラフ : 電流グラフ = 黄金比 φ : 1（SDL_CycleLogger）。False: 電流グラフは高さ 92px
+
     def layout(self) -> None:
-        """余白は px で固定し、残りを 電圧グラフ : 電流グラフ = 黄金比 φ : 1 に分ける"""
+        """余白・電流グラフの高さを px で固定し、電圧グラフを残りに伸ばす（golden なら残りを φ : 1 に分ける）"""
         # 余白は DESIGN.md の px。figure の dpi が 100 を超える（画面の拡大率）ときはその分広げる
         k = self.figure.dpi / 100
         w, h = self.figure.get_size_inches() * self.figure.dpi / k
         w, h = max(w, 200), max(h, 200)
         left, right = LCD_LEFT / w, 1 - LCD_RIGHT / w
-        current_h = golden_minor(max(h - LCD_TOP - LCD_BOTTOM - LCD_GAP, 40))
+        current_h = golden_minor(max(h - LCD_TOP - LCD_BOTTOM - LCD_GAP, 40)) if self.golden else LCD_CURRENT_H
         v_bottom = (LCD_BOTTOM + current_h + LCD_GAP) / h
         self.ax_i.set_position((left, LCD_BOTTOM / h, right - left, current_h / h))
         self.ax_v.set_position((left, v_bottom, right - left, max(1 - LCD_TOP / h - v_bottom, 0.05)))
@@ -343,18 +346,20 @@ def png_title_lines(base: str | None, model: str, current: float | None, cutoff:
 
 def render_png(path: Path, elapsed: Sequence[float], voltage: Sequence[float], current: Sequence[float],
                cutoff: float | None, set_current: float | None, title_lines: list[str],
-               markers: Sequence[float] = (), lower: str = LOWER_CURRENT, before_save=None) -> Figure:
+               markers: Sequence[float] = (), lower: str = LOWER_CURRENT, before_save=None,
+               upper_ratio: float = 2.0) -> Figure:
     """1600×1000 px の白背景 PNG を保存する（画面のグラフとは別の Figure で描く）。
 
     横軸はいつも測定全体に合わせる（画面の横軸の設定には関係なく、最初から最後までが収まる）。
     markers: 縦線を引く経過時間 [s]（オフセットを入れたとき、負荷を ON・OFF にした時刻）。
     lower: 下段の縦軸名（LOWER_CURRENT / LOWER_POWER）。current・set_current はその量の値と設定値。
-    before_save: 保存の直前に (fig, ax_v, ax_i) を渡して呼ぶ関数（線や軸を足すとき）
+    before_save: 保存の直前に (fig, ax_v, ax_i) を渡して呼ぶ関数（線や軸を足すとき）。
+    upper_ratio: 上段（電圧）の高さ ÷ 下段の高さ（SDL_CycleLogger は黄金比）
     """
     setup_fonts()
     fig = Figure(figsize=PNG_SIZE_INCH, dpi=PNG_DPI, facecolor=C["png-bg"])
     FigureCanvasAgg(fig)
-    gs = fig.add_gridspec(2, 1, height_ratios=[GOLDEN, 1], hspace=0.08)
+    gs = fig.add_gridspec(2, 1, height_ratios=[upper_ratio, 1], hspace=0.08)
     ax_v = fig.add_subplot(gs[0])
     ax_i = fig.add_subplot(gs[1], sharex=ax_v)
     for ax in (ax_v, ax_i):
