@@ -336,7 +336,7 @@ CSV は 1 本で、試験情報・備考のあとに **サイクル結果**（�
 ### Arduino との通信（USB シリアル 115200bps、1 行ずつ）
 | PC → Arduino | 応答 |
 |---|---|
-| `*IDN?` | `BQCYCLER,1.5` |
+| `*IDN?` | `BQCYCLER,1.6` |
 | `CHG ON` / `CHG OFF` | `OK`（給電の許可／停止） |
 | `CHG?` | `ON` / `OFF` |
 | `READ?` | `V=4061,I=512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981`（mV・mA・%・%・mAh・mAh・0.1K。SOH は BQ27426 の StateOfHealth（0x20）で、まだ求めていないときは -1。スケッチ 1.5 からは末尾に `,RST=<リセットの回数>,FLG=<Flags>`。読めないときは `ERR I2C <理由> <コマンド>`（理由: `NACK_ADDR` 応答なし・`BUS`・`TIMEOUT`・`SHORT` など）） |

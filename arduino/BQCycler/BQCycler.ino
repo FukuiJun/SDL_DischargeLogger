@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.5
+//   *IDN?    → BQCYCLER,1.6
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -30,6 +30,10 @@
 //   Arduino UNO R4 の Wire では BQ27426 が応答しない例があったため、こちらを標準にする（R3 でも動く）。
 //   0 にすると Wire（GAUGE_WIRE）を使う。
 #define GAUGE_SOFT_I2C 1
+
+// BQ27426 のリセットの検出（ITPOR を数えて、正式な手順で消す）。1.5 で入れたが、消す手順のあと BQ27426 が
+// 応答しなくなる例があったため、1.6 からは止めておく（0）。1 にすると 1.5 と同じ動き
+#define GAUGE_RESET_CHECK 0
 
 #include <Wire.h>
 
@@ -376,7 +380,9 @@ void replyReading() {
   if (!readWord(CMD_SOH, soh)) soh = 0;  // SOH だけ読めないときは -1 を返す（ほかの値は返す）
   uint16_t flags;
   bool haveFlags = readWord(CMD_FLAGS, flags);
+#if GAUGE_RESET_CHECK
   if (haveFlags) checkReset(flags);
+#endif
   Serial.print("V="); Serial.print(v);
   Serial.print(",I="); Serial.print((int16_t)i);
   Serial.print(",SOC="); Serial.print(soc);
@@ -398,7 +404,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.5");
+    Serial.println("BQCYCLER,1.6");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
