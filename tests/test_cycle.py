@@ -53,6 +53,9 @@ def test_parse_reading():
     assert r.soh is None  # SOH のない古いスケッチ（1.0）の応答
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981").soh == 97
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981").soh is None
+    r = arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981,RST=2,FLG=28")
+    assert r.resets == 2 and r.soh == 97  # スケッチ 1.5 以降（FLG は使わない）
+    assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").resets is None
     with pytest.raises(GaugeError):
         arduino_client.parse_reading("ERR I2C")
     with pytest.raises(arduino_client.ArduinoError):
@@ -107,7 +110,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     rows = read_csv(r.csv_path)
     d = {row[0]: row[1:] for row in rows if row}
     assert d["終了理由"] == ["完了"] and d["サイクル数"] == ["2"] and d["最後に充電"] == ["する"]
-    assert d["Arduino"] == ["BQCYCLER,1.4"] and d["備考"] == ["メモ"]
+    assert d["Arduino"] == ["BQCYCLER,1.5"] and d["備考"] == ["メモ"]
     assert "メーカー" not in d and "満充電電圧[V]" not in d  # SDL_CycleLogger では選ばない
     i = rows.index(["サイクル結果"])
     assert rows[i + 1][:3] == ["サイクル", "充電時間[s]", "充電完了"]
@@ -682,3 +685,23 @@ def test_cycle_gui_limits_input(cycle_app, app_dir):
     app.max_t_var.set("45")
     app._remember_settings()
     assert (app.settings.max_voltage, app.settings.max_temp) == (4.25, 45.0)
+
+
+def test_cycle_logs_gauge_reset(bench, tmp_path, caplog):
+    """BQ27426 のリセットの回数（スケッチ 1.5 の RST）が増えたらログとメッセージに残す"""
+    fake, ard = bench
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond())
+    s.start()
+    time.sleep(0.4)
+    ard.resets = 1
+    time.sleep(0.4)
+    s.request_stop()
+    s.wait(10)
+    assert any("BQ27426 がリセットされました（Arduino が起動してから 1 回）" in r.message for r in caplog.records)
+    statuses = []
+    while not s.events.empty():
+        kind, payload = s.events.get()
+        if kind == "status":
+            statuses.append(payload)
+    assert any("1 回目" in t for t in statuses)

@@ -182,6 +182,7 @@ class CycleSession:
         self._von_prev: tuple[float, bool] | None = None
         self._invalid = 0
         self._gauge_invalid = 0
+        self._gauge_resets: int | None = None  # BQ27426 のリセットの回数（スケッチ 1.5 以降が数える）
         self._below = 0
         # anomaly_limits はテストで待ち時間などを短くするとき。ふだんは電圧・温度の上限だけ試験条件から
         limits = anomaly_limits or AnomalyLimits(max_voltage=conditions.max_voltage, max_temp=conditions.max_temp)
@@ -412,6 +413,16 @@ class CycleSession:
                 if self._below >= CUTOFF_CONSECUTIVE and not self._end_discharge():
                     return
 
+    def _note_gauge_resets(self, gauge: GaugeReading) -> None:
+        """BQ27426 がリセットされた（電源の入り直し）ことを Arduino が数えていたら、ログとメッセージに残す"""
+        if gauge.resets is None:
+            return
+        before, self._gauge_resets = self._gauge_resets, gauge.resets
+        if before is not None and gauge.resets > before:
+            log.warning("BQ27426 がリセットされました（Arduino が起動してから %d 回）。BQ27426 の電源（BAT）が瞬間的に"
+                        "下がっている可能性があります", gauge.resets)
+            self._status(f"BQ27426 がリセットされました（{gauge.resets} 回目）。BQ27426 の電源・配線を確認してください")
+
     def _check_anomaly(self, s: CycleSample) -> str | None:
         """異常の内容（なければ None）。Arduino の給電の状態が指示と違えば、まず指示し直す"""
         expected = self.phase == PHASE_CHARGE
@@ -472,6 +483,7 @@ class CycleSession:
             try:
                 gauge = self.arduino.read_gauge()
                 self._gauge_invalid = 0
+                self._note_gauge_resets(gauge)
             except GaugeError as e:
                 gauge = None
                 self._gauge_invalid += 1

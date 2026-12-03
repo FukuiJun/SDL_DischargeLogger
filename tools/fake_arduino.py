@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.4"
+IDN = "BQCYCLER,1.5"
 
 
 class FakeArduino:
@@ -42,6 +42,7 @@ class FakeArduino:
         self.load_bypass = False      # True にすると BQ27426 が SDL の放電電流を見ない（SDL を電池寄りにつないだ模擬）
         self.temperature_c = 25.0     # BQ27426 の温度 [℃]
         self.soh = 97                 # BQ27426 の SOH [%]（-1 はまだ求めていない）
+        self.resets = 0               # BQ27426 のリセットを見た回数（READ? の RST）
         self.silent = False
         self.commands: list[str] = []
         self._lock = threading.Lock()
@@ -89,7 +90,8 @@ class FakeArduino:
             remaining = s.remaining_mah
             full = s.capacity_mah
         return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},SOH={self.soh},"
-                f"RM={round(remaining)},FCC={round(full)},T={round((self.temperature_c + 273.15) * 10)}")
+                f"RM={round(remaining)},FCC={round(full)},T={round((self.temperature_c + 273.15) * 10)},"
+                f"RST={self.resets},FLG=8")
 
     # ---- 命令 ----
     def handle(self, line: str) -> str:

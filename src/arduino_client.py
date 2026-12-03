@@ -50,6 +50,7 @@ class GaugeReading:
     full: int           # 満充電容量 [mAh]
     temperature: float  # [℃]
     soh: int | None = None  # 劣化度 SOH [%]（BQ27426 がまだ求めていない・古いスケッチは None）
+    resets: int | None = None  # BQ27426 のリセットを Arduino が見た回数（スケッチ 1.5 以降。古いスケッチは None）
 
 
 def parse_reading(text: str) -> GaugeReading:
@@ -62,7 +63,8 @@ def parse_reading(text: str) -> GaugeReading:
         soh = int(d["SOH"]) if "SOH" in d else -1
         return GaugeReading(voltage=int(d["V"]) / 1000, current_ma=float(int(d["I"])), soc=int(d["SOC"]),
                             remaining=int(d["RM"]), full=int(d["FCC"]), temperature=round(int(d["T"]) / 10 - 273.15, 1),
-                            soh=soh if 0 <= soh <= 100 else None)
+                            soh=soh if 0 <= soh <= 100 else None,
+                            resets=int(d["RST"]) if "RST" in d else None)
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 

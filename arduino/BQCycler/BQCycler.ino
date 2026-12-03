@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.4
+//   *IDN?    → BQCYCLER,1.5
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -20,7 +20,9 @@
 //              読めないときは ERR I2C <理由> <コマンド>（理由: NACK_ADDR = アドレスに応答なし、NACK_DATA、
 //              BUS = バスエラー、TIMEOUT、SHORT = 2 バイト読めない、E<番号> = その他）例: ERR I2C NACK_ADDR 0x04
 //   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
-//   STAT?    → RETRY=<回数>   BQ27426 を読み直した回数（起動してからの合計。通信の調子を見る用）
+//   STAT?    → RETRY=<回数>,RST=<回数>,POR=<結果>   読み直した回数・BQ27426 のリセットを見た回数（起動してから）・
+//              ITPOR を最後に消そうとした結果（OK / ERR_… / -）
+//   READ? の末尾に ,RST=<回数>,FLG=<Flags の 16 進>（BQ27426 のリセットの確認用。下の「リセットの検出」）
 //   READ? は 1 つの値につき 3 回まで読み直す（それでも読めないときだけ ERR I2C）
 // 起動直後は給電を停止にする。PC から命令が来ないあいだは最後の状態を保つ。
 
@@ -181,6 +183,17 @@ bool readWordOnce(uint8_t cmd, uint16_t &value) {
   return true;
 }
 
+// BQ27426 の 2 バイトのコマンドに書く（Control() の命令用）
+bool writeWordOnce(uint8_t cmd, uint16_t value) {
+  i2cErrorCmd = cmd;
+  if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
+  if (i2cWrite(BQ27426_ADDR << 1) != 0) return fail("NACK_ADDR");
+  if (i2cWrite(cmd) != 0 || i2cWrite(value & 0xFF) != 0 || i2cWrite(value >> 8) != 0) return fail("NACK_DATA");
+  i2cStop();
+  delayMicroseconds(100);
+  return true;
+}
+
 #else
 // ---- Wire（Arduino の I2C 機能）----
 void gaugeBegin() {
@@ -222,6 +235,18 @@ bool readWordOnce(uint8_t cmd, uint16_t &value) {
   value = (uint16_t)lo | ((uint16_t)hi << 8);
   return true;
 }
+
+bool writeWordOnce(uint8_t cmd, uint16_t value) {
+  i2cErrorCmd = cmd;
+  GAUGE_WIRE.beginTransmission(BQ27426_ADDR);
+  GAUGE_WIRE.write(cmd);
+  GAUGE_WIRE.write((uint8_t)(value & 0xFF));
+  GAUGE_WIRE.write((uint8_t)(value >> 8));
+  uint8_t err = GAUGE_WIRE.endTransmission();
+  delayMicroseconds(100);
+  if (err != 0) { i2cError = err == 2 ? "NACK_ADDR" : "NACK_DATA"; return false; }
+  return true;
+}
 #endif
 
 // 読めなかったら少し待って読み直す（BQ27426 は内部の処理中に返事をしないことがある。雑音で 1 回失敗することもある）
@@ -240,6 +265,81 @@ bool readWord(uint8_t cmd, uint16_t &value) {
     if (readWordOnce(cmd, value)) return true;
   }
   return false;
+}
+
+bool writeWord(uint8_t cmd, uint16_t value) {
+  for (int k = 0; k < READ_TRIES; k++) {
+    if (k > 0) {
+      retryCount++;
+#if GAUGE_SOFT_I2C
+      i2cRecover();
+#endif
+      delay(5);
+    }
+    if (writeWordOnce(cmd, value)) return true;
+  }
+  return false;
+}
+
+// ---- BQ27426 のリセットの検出（Flags の ITPOR）----
+// ITPOR は BQ27426 がリセット（電源の入り直し）されると 1 になり、自分では消えない。
+// そこで 1 を見たら「リセット 1 回」と数え、正式な手順（ロック解除 → 設定モード → ソフトリセット → 再ロック）で 0 に戻す。
+// 次にまた 1 になっていたら、その間にもう一度リセットされたということ。ソフトリセットで設定は変わらない。
+const uint8_t CMD_CONTROL = 0x00;
+const uint8_t CMD_FLAGS = 0x06;
+const uint16_t FLAG_CFGUPMODE = 0x0010;
+const uint16_t FLAG_ITPOR = 0x0020;
+const uint16_t CTRL_STATUS = 0x0000;
+const uint16_t CTRL_SET_CFGUPDATE = 0x0013;
+const uint16_t CTRL_SEALED = 0x0020;
+const uint16_t CTRL_SOFT_RESET = 0x0042;
+const uint16_t UNSEAL_KEY = 0x8000;      // BQ27426 の初期のロック解除キー（2 回書く）
+const uint16_t STATUS_SS = 0x2000;       // CONTROL_STATUS の SS（ロック中）
+
+uint16_t resetCount = 0;     // BQ27426 のリセットを見た回数（Arduino が起動してから。起動時に立っていた分は数えない）
+bool porChecked = false;     // 起動後の最初の確認が済んだ
+const char *porState = "-";  // 最後に ITPOR を消そうとした結果（STAT? で返す）
+
+bool waitFlag(uint16_t mask, bool set, unsigned long ms) {
+  unsigned long t0 = millis();
+  uint16_t f;
+  while (millis() - t0 < ms) {
+    if (readWord(CMD_FLAGS, f) && (((f & mask) != 0) == set)) return true;
+    delay(20);
+  }
+  return false;
+}
+
+// ITPOR を 0 に戻す。成功したら true
+bool clearItpor() {
+  uint16_t status;
+  if (!writeWord(CMD_CONTROL, CTRL_STATUS) || !readWord(CMD_CONTROL, status)) { porState = "ERR_STATUS"; return false; }
+  bool sealed = (status & STATUS_SS) != 0;
+  if (sealed && (!writeWord(CMD_CONTROL, UNSEAL_KEY) || !writeWord(CMD_CONTROL, UNSEAL_KEY))) {
+    porState = "ERR_UNSEAL"; return false;
+  }
+  bool ok = writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) && waitFlag(FLAG_CFGUPMODE, true, 1000);
+  if (!ok) porState = "ERR_CFGUPDATE";
+  // 設定モードに入れなくても、入れたときも、ソフトリセットで抜ける（設定モードのままにしない）
+  if (!writeWord(CMD_CONTROL, CTRL_SOFT_RESET) || !waitFlag(FLAG_CFGUPMODE, false, 1000)) {
+    if (ok) porState = "ERR_SOFTRESET";
+    ok = false;
+  }
+  if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
+  uint16_t f;
+  if (ok && readWord(CMD_FLAGS, f) && (f & FLAG_ITPOR)) { porState = "ERR_STILL_SET"; ok = false; }
+  if (ok) porState = "OK";
+  return ok;
+}
+
+bool needClear = false;  // ITPOR を消す（READ? の応答を返したあとで行う。PC を待たせないため）
+
+// READ? のたびに呼ぶ。ITPOR が立っていたら数え、消す予約をする
+void checkReset(uint16_t flags) {
+  if (!(flags & FLAG_ITPOR)) { porChecked = true; return; }
+  if (porChecked) resetCount++;  // 起動して最初に見た分（電池をつないだときのもの）は数えない
+  porChecked = true;
+  needClear = true;
 }
 
 void replyI2cError() {
@@ -274,20 +374,31 @@ void replyReading() {
     return;
   }
   if (!readWord(CMD_SOH, soh)) soh = 0;  // SOH だけ読めないときは -1 を返す（ほかの値は返す）
+  uint16_t flags;
+  bool haveFlags = readWord(CMD_FLAGS, flags);
+  if (haveFlags) checkReset(flags);
   Serial.print("V="); Serial.print(v);
   Serial.print(",I="); Serial.print((int16_t)i);
   Serial.print(",SOC="); Serial.print(soc);
   Serial.print(",SOH="); Serial.print((soh >> 8) == 0 ? -1 : (int)(soh & 0xFF));
   Serial.print(",RM="); Serial.print(rm);
   Serial.print(",FCC="); Serial.print(fcc);
-  Serial.print(",T="); Serial.println(t);
+  Serial.print(",T="); Serial.print(t);
+  Serial.print(",RST="); Serial.print(resetCount);
+  Serial.print(",FLG=");
+  if (haveFlags) Serial.println(flags, HEX); else Serial.println("NA");
+  if (needClear) {  // 応答を返してから（1〜2 秒かかることがある）
+    Serial.flush();
+    needClear = false;
+    clearItpor();
+  }
 }
 
 void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.4");
+    Serial.println("BQCYCLER,1.5");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
@@ -301,8 +412,9 @@ void handle(String cmd) {
   } else if (cmd == "I2C?") {
     replyScan();
   } else if (cmd == "STAT?") {
-    Serial.print("RETRY=");
-    Serial.println(retryCount);
+    Serial.print("RETRY="); Serial.print(retryCount);
+    Serial.print(",RST="); Serial.print(resetCount);
+    Serial.print(",POR="); Serial.println(porState);
   } else if (cmd.length() > 0) {
     Serial.println("ERR UNKNOWN");
   }
