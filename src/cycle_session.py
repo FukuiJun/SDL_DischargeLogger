@@ -34,6 +34,7 @@ log = logging.getLogger("sdl.cycle")
 PHASE_CHARGE = "充電"
 PHASE_DISCHARGE = "放電"
 PHASE_REST = "休止"            # 充電と放電を切り替えるあいだ（給電も負荷も止める）
+CHARGE_DONE_S = 10.0            # 充電完了：BQ27426 の電流が完了電流以下の状態がこの秒数続いたら（固定）
 START_CHARGE = PHASE_CHARGE     # 充電から始める
 START_DISCHARGE = PHASE_DISCHARGE
 NAME_SUFFIX = "サイクル"        # 出力フォルダ・ファイル名の一番後ろ
@@ -71,7 +72,7 @@ class CycleConditions:
     cutoff: float               # 終止電圧 [V]
     interval: float             # 取得周期 [s]
     charge_done_ma: float = 10.0   # 充電完了：BQ27426 の電流がこの値以下で
-    charge_done_s: float = 60.0    # この秒数続いたら
+    charge_done_s: float = CHARGE_DONE_S  # この秒数続いたら（画面からは変えない。テストで短くする）
     charge_max_h: float = 2.0      # 充電の上限時間 [h]
     cycles: int = 1                # 充電 → 放電 をくり返す回数
     final_charge: bool = True      # 最後にもう一度充電して終える

@@ -194,8 +194,8 @@ def test_nice_current_axis():
 # ---- 設定 ----
 def test_cycle_settings_roundtrip(app_dir, tmp_path):
     s = cycle_settings.load()
-    assert (s.current, s.cutoff, s.charge_done_ma, s.charge_done_s, s.charge_max_h, s.cycles, s.final_charge) == \
-        (0.4, 3.5, 10.0, 60.0, 2.0, 3, True)
+    assert (s.current, s.cutoff, s.charge_done_ma, s.charge_max_h, s.cycles, s.final_charge, s.rest_s, s.start_with) == \
+        (0.4, 3.5, 10.0, 2.0, 3, True, 20.0, "充電")
     s.arduino_port, s.cycles, s.final_charge, s.folder = "COM7", 5, False, str(tmp_path)
     assert cycle_settings.save(s)
     assert (app_dir / "sdl_cycle_settings.json").exists()
@@ -319,8 +319,10 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
     ard.soh = -1  # BQ27426 がまだ SOH を求めていない
     assert pump(app.root, lambda: app.values["soh"] is None)
     gauge = app.value_fonts[1]
-    gauge.fit(600)  # 狭い枠では数字を小さくする
-    assert gauge.size < gauge.full and gauge.font.measure(gauge.sample) <= 600 / gauge.columns
+    gauge.fit(500)  # 狭い枠では、下段の 6 列の値が全部収まる大きさまで小さくする
+    widths = {k: gauge.font.measure(s) for k, s in __import__("cycle_gui").GAUGE_SAMPLES.items()}
+    assert gauge.size < gauge.full and sum(widths.values()) <= 500
+    assert widths["soc"] < widths["gi"]  # SOC・SOH の列は電流の列より狭い
     gauge.fit(2000)
     assert gauge.size == gauge.full
     assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_サイクル.csv"
@@ -392,7 +394,9 @@ def test_cycle_png_golden_ratio(tmp_path):
 
 
 @needs_display
-def test_cycle_gui_run_to_done(cycle_app, bench, tmp_path):
+def test_cycle_gui_run_to_done(cycle_app, bench, tmp_path, monkeypatch):
+    import cycle_session
+
     fake, ard = bench
     app = cycle_app
     app.host_var.set("127.0.0.1")
@@ -405,7 +409,8 @@ def test_cycle_gui_run_to_done(cycle_app, bench, tmp_path):
     app.current_var.set("1.000")
     app.cutoff_var.set("3.100")
     app.done_ma_var.set("10")
-    app.done_s_var.set("0.3")
+    monkeypatch.setattr(cycle_session, "CHARGE_DONE_S", 0.3)  # 充電完了の時間は 10 秒固定（テストでは短く）
+    app.rest_var.set("0")
     app.cycles_var.set("1")
     app.interval_segment.radios[0].invoke()  # 1 秒
     app.final_charge_var.set(False)
@@ -438,7 +443,14 @@ def test_cycle_gui_input_checks(cycle_app):
         app.read_conditions()
     app.max_h_var.set("2")
     c = app.read_conditions()
-    assert (c.charge_done_ma, c.charge_done_s, c.charge_max_h, c.cycles, c.von, c.interval) == (10, 60, 2, 3, 3.4, 1.0)
+    assert (c.charge_done_ma, c.charge_done_s, c.charge_max_h, c.cycles, c.von, c.interval) == (10, 10, 2, 3, 3.4, 1.0)
+    assert (c.start_with, c.rest_s) == ("充電", 20.0)  # チェックなしは充電から
+    app.discharge_first_var.set(True)
+    app.rest_var.set("5")
+    c = app.read_conditions()
+    assert (c.start_with, c.rest_s, c.ends_with_final_charge) == ("放電", 5.0, False)
+    app._refresh()
+    assert str(app.final_charge_chk["state"]) == "disabled"  # 放電から始めると、最後の充電は使わない
 
 
 @needs_display

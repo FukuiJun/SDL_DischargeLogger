@@ -27,6 +27,7 @@ import notify
 import power
 import recorder
 import settings as settings_mod
+import cycle_session
 import theme
 import wiring_check
 from arduino_client import ArduinoClient, ArduinoError
@@ -83,6 +84,33 @@ def fmt_temperature(c: float) -> str:
 
 # 下段の BQ27426 の値と見出し（経過時間も同じ段に並べる）
 GAUGE_CAPTIONS = (("gv", "ゲージ電圧"), ("gi", "ゲージ電流"), ("soc", "SOC"), ("soh", "SOH"), ("temp", "温度"), ("elapsed", "経過時間"))
+# 下段の各列のいちばん長い値。列の幅はこの文字の幅に比例させる（SOC・SOH は狭く、電圧・電流・経過時間は広く）
+GAUGE_SAMPLES = {"gv": "0.000 V", "gi": "-0000 mA", "soc": "100 %", "soh": "100 %", "temp": "00.0 ℃",
+                 "elapsed": "00:00:00"}
+GAUGE_GAP = 10  # 下段の列の間 [px]
+
+
+class GaugeRowFont:
+    """下段の数字の文字。列の幅を各列のいちばん長い値の幅に比例させ、狭い枠では全部が収まる大きさまで小さくする"""
+
+    def __init__(self, root, fonts: Fonts, size: int):
+        self.font = gui.tkfont.Font(root=root, font=fonts.num_px(size))
+        self.full = px(size)
+
+    def widths(self) -> dict[str, int]:
+        """元の大きさでの各列の幅 [px]（列の比に使う）"""
+        self.font.configure(size=-self.full)
+        return {k: self.font.measure(s) for k, s in GAUGE_SAMPLES.items()}
+
+    def fit(self, width: int) -> None:
+        need = sum(self.widths().values())
+        room = width - px(GAUGE_GAP) * (len(GAUGE_SAMPLES) - 1)
+        size = self.full if need <= room else max(int(self.full * room / need), px(12))
+        self.font.configure(size=-size)
+
+    @property
+    def size(self) -> int:
+        return -int(self.font.cget("size"))
 VALUE_KEYS = ("v", "i", "p") + tuple(key for key, _ in GAUGE_CAPTIONS)
 GAUGE_NONE = {"gv": None, "gi": None, "soc": None, "soh": None, "temp": None}
 
@@ -150,7 +178,7 @@ class CycleApp:
 
         self._build()
         for var in (self.current_var, self.cutoff_var, self.interval_var, self.number_var, self.done_ma_var,
-                    self.done_s_var, self.max_h_var, self.cycles_var, self.max_v_var, self.max_t_var):
+                    self.max_h_var, self.cycles_var, self.max_v_var, self.max_t_var):
             var.trace_add("write", lambda *_: self._refresh())
         self._refresh()
         root.after(POLL_MS, self._poll)
@@ -246,7 +274,7 @@ class CycleApp:
         # 数字の大きさは枠の幅に合わせて小さくする（狭い画面で隣の値と重ならないように）
         # 文字の大きさは 上段 : 下段 = 黄金比
         self.value_fonts = [gui.FittedFont(self.root, f, theme.NUM_L, 3, "00.000 W", 12),
-                            gui.FittedFont(self.root, f, theme.NUM_M, len(GAUGE_CAPTIONS), "-0000 mA", 8)]
+                            GaugeRowFont(self.root, f, theme.NUM_M)]
         values.bind("<Configure>", lambda e: [vf.fit(e.width) for vf in self.value_fonts])
         big_font, gauge_font = (vf.font for vf in self.value_fonts)
         top = tk.Frame(values, bg=bg)
@@ -258,12 +286,14 @@ class CycleApp:
             self.value_labels[key] = lbl
         bottom = tk.Frame(values, bg=bg)
         bottom.pack(fill="x", pady=(px(4), 0))
+        col_w = self.value_fonts[1].widths()
         for k, (key, caption) in enumerate(GAUGE_CAPTIONS):
-            bottom.columnconfigure(k, weight=1, uniform="gauge")
+            bottom.columnconfigure(k, weight=col_w[key], uniform="gauge")
+            gap = (px(GAUGE_GAP) if k else 0, 0)
             tk.Label(bottom, text=caption, font=f.ui_px(12), bg=bg, fg=C["lcd-label"], anchor="e").grid(
-                row=0, column=k, sticky="ew", padx=(px(8) if k else 0, 0))
+                row=0, column=k, sticky="ew", padx=gap)
             lbl = tk.Label(bottom, text=DASH, font=gauge_font, bg=bg, fg=C["lcd-dim"], anchor="e")
-            lbl.grid(row=1, column=k, sticky="ew", padx=(px(8) if k else 0, 0))
+            lbl.grid(row=1, column=k, sticky="ew", padx=gap)
             self.value_labels[key] = lbl
         hline(lcd, C["lcd-rule"]).grid(row=3, column=0, sticky="ew")
 
@@ -311,11 +341,10 @@ class CycleApp:
         self.current_var = tk.StringVar(value=f"{s.current:.3f}")
         self.cutoff_var = tk.StringVar(value=f"{s.cutoff:.3f}")
         self.done_ma_var = tk.StringVar(value=f"{s.charge_done_ma:g}")
-        self.done_s_var = tk.StringVar(value=f"{s.charge_done_s:g}")
         self.max_h_var = tk.StringVar(value=f"{s.charge_max_h:g}")
         self.cycles_var = tk.StringVar(value=str(s.cycles))
         self.rest_var = tk.StringVar(value=f"{s.rest_s:g}")
-        self.start_var = tk.StringVar(value=s.start_with)
+        self.discharge_first_var = tk.BooleanVar(value=s.start_with == START_DISCHARGE)
         self.max_v_var = tk.StringVar(value=f"{s.max_voltage:.2f}")
         self.max_t_var = tk.StringVar(value=f"{s.max_temp:g}")
         self.interval_var = tk.StringVar(value=f"{s.interval:g}")
@@ -376,20 +405,20 @@ class CycleApp:
         dis = card(0, "放電設定")
         card_row(dis, 0, "電流 [A]", self.current_var)
         card_row(dis, 1, "終止電圧 [V]", self.cutoff_var)
-        # 充電：BQ27426 の電流が「完了電流」以下で「完了時間」続くか、「上限」の時間がたったら終える
+        # 充電：BQ27426 の電流が「完了電流」以下で 10 秒続くか、「充電上限」の時間がたったら終える
         chg = card(1, "充電設定")
         card_row(chg, 0, "完了電流 [mA]", self.done_ma_var)
-        card_row(chg, 1, "完了時間 [s]", self.done_s_var)
-        card_row(chg, 2, "上限 [h]", self.max_h_var)
+        card_row(chg, 1, "充電上限 [h]", self.max_h_var)
 
         form = grid_form(body)
         form.pack(fill="x", pady=(px(8), 0))
-        # 充電から始めるか、放電から始めるか（試験中は変えられない）
-        self.start_segment = Segmented(row(form, 0, "開始"), f, self.start_var,
-                                       [("充電から", START_CHARGE), ("放電から", START_DISCHARGE)])
-        self.start_segment.frame.pack(fill="x")
-        self.segments.append(self.start_segment)
-        self.start_var.trace_add("write", lambda *_: self._refresh())
+        # 放電から始める（チェックなしは充電から。試験中は変えられない）
+        self.discharge_first_chk = tk.Checkbutton(
+            form, text="放電から始める（チェックなしは充電から）", variable=self.discharge_first_var,
+            bg=C["panel"], fg=C["text"], activebackground=C["panel"], activeforeground=C["text"],
+            selectcolor=C["input-bg"], font=f.ui_px(13), highlightthickness=0, bd=0, anchor="w", padx=0,
+            command=self._refresh)
+        self.discharge_first_chk.grid(row=0, column=0, columnspan=2, sticky="w", pady=px(4))
         cell = row(form, 1, "サイクル数")
         box(cell, self.cycles_var, 52)
         tk.Label(cell, text="切替の休止", **lab).pack(side="left", padx=(px(16), px(6)))
@@ -520,7 +549,9 @@ class CycleApp:
             b.set_state("normal" if editable else "disabled")
         self.folder_btn.set_enabled(editable)
         # 最後に充電して終える：充電から始めるときだけ（放電から始めるとサイクルが充電で終わる）
-        charge_first = (self.session.cond.start_with if running and self.session else self.start_var.get()) == START_CHARGE
+        charge_first = (self.session.cond.start_with == START_CHARGE if running and self.session
+                        else not self.discharge_first_var.get())
+        self.discharge_first_chk.configure(state="normal" if editable else "disabled")
         self.final_charge_chk.configure(state="normal" if editable and charge_first else "disabled")
         power.keep_awake(self.keep_awake_var.get() and running)
 
@@ -536,7 +567,7 @@ class CycleApp:
         cur = try_number(self.current_var.get(), settings_mod.CURRENT_RANGE)
         cutoff = try_number(self.cutoff_var.get(), settings_mod.CUTOFF_RANGE)
         ma = try_number(self.done_ma_var.get(), cycle_settings.CHARGE_DONE_MA_RANGE)
-        sec = try_number(self.done_s_var.get(), cycle_settings.CHARGE_DONE_S_RANGE)
+        sec = cycle_session.CHARGE_DONE_S
         cycles = self.cycles_var.get().strip()
         if running and self.session is not None:
             c = self.session.cond
@@ -804,10 +835,9 @@ class CycleApp:
         current = parse_number(self.current_var.get(), "放電電流", *settings_mod.CURRENT_RANGE, "A", 3)
         cutoff = parse_number(self.cutoff_var.get(), "終止電圧", *settings_mod.CUTOFF_RANGE, "V", 3)
         done_ma = parse_number(self.done_ma_var.get(), "充電完了の電流", *cycle_settings.CHARGE_DONE_MA_RANGE, "mA", 0)
-        done_s = parse_number(self.done_s_var.get(), "充電完了の時間", *cycle_settings.CHARGE_DONE_S_RANGE, "秒", 0)
         max_h = parse_number(self.max_h_var.get(), "充電上限", *cycle_settings.CHARGE_MAX_H_RANGE, "時間", 1)
         rest = parse_number(self.rest_var.get(), "切替の休止", *cycle_settings.REST_RANGE, "秒", 0)
-        start_with = self.start_var.get() if self.start_var.get() in (START_CHARGE, START_DISCHARGE) else START_CHARGE
+        start_with = START_DISCHARGE if self.discharge_first_var.get() else START_CHARGE
         max_v = parse_number(self.max_v_var.get(), "異常検知の電圧の上限", *cycle_settings.MAX_VOLTAGE_RANGE, "V", 2)
         max_t = parse_number(self.max_t_var.get(), "異常検知の温度の上限", *cycle_settings.MAX_TEMP_RANGE, "℃", 0)
         if max_v <= cutoff:
@@ -823,7 +853,8 @@ class CycleApp:
         if interval not in cycle_settings.INTERVAL_PRESETS:
             raise InputError("取得周期は 1・2・5・10 秒から選んでください")
         return CycleConditions(model=self.model_var.get().strip(), current=current, cutoff=cutoff, interval=interval,
-                               charge_done_ma=done_ma, charge_done_s=done_s, charge_max_h=max_h, cycles=cycles,
+                               charge_done_ma=done_ma, charge_done_s=cycle_session.CHARGE_DONE_S,
+                               charge_max_h=max_h, cycles=cycles,
                                final_charge=self.final_charge_var.get(), von=round(cutoff - gui.VON_OFFSET_V, 3),
                                number=self.number_var.get(), max_voltage=max_v, max_temp=max_t, rest_s=rest,
                                start_with=start_with)
@@ -1113,7 +1144,6 @@ class CycleApp:
         for name, var, rng in (("current", self.current_var, settings_mod.CURRENT_RANGE),
                                ("cutoff", self.cutoff_var, settings_mod.CUTOFF_RANGE),
                                ("charge_done_ma", self.done_ma_var, cycle_settings.CHARGE_DONE_MA_RANGE),
-                               ("charge_done_s", self.done_s_var, cycle_settings.CHARGE_DONE_S_RANGE),
                                ("charge_max_h", self.max_h_var, cycle_settings.CHARGE_MAX_H_RANGE),
                                ("max_voltage", self.max_v_var, cycle_settings.MAX_VOLTAGE_RANGE),
                                ("max_temp", self.max_t_var, cycle_settings.MAX_TEMP_RANGE),
@@ -1130,8 +1160,7 @@ class CycleApp:
         if self.interval_var.get() and float(self.interval_var.get()) in cycle_settings.INTERVAL_PRESETS:
             s.interval = float(self.interval_var.get())
         s.final_charge = self.final_charge_var.get()
-        if self.start_var.get() in cycle_settings.START_CHOICES:
-            s.start_with = self.start_var.get()
+        s.start_with = START_DISCHARGE if self.discharge_first_var.get() else START_CHARGE
         s.keep_awake = self.keep_awake_var.get()
         s.sound = self.sound_var.get()
 
