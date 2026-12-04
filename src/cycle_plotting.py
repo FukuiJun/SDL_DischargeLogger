@@ -17,6 +17,7 @@ import plotting
 from theme import C, GOLDEN
 
 LOWER = "電流 [mA]（充電 +／放電 −）"
+SOC_LABEL = "SOC [%]"
 
 
 def current_ylim(set_current: float | None, gauge_ma: Sequence[float]) -> float:
@@ -75,6 +76,36 @@ class CycleLcdPlot(plotting.LcdPlot):
         """t: 経過時間 [s]、v: SDL の電圧、gv: BQ27426 の電圧、gi: BQ27426 の電流 [mA]、set_current: 放電電流 [A]"""
         self.update(t, v, gi, cutoff, None, span_hours, fit=fit, markers=markers, lower=LOWER)
         _finish_axes(self.ax_v, self.ax_i, t, v, gv, gi, cutoff, set_current)
+        for tick in self.ax_v.yaxis.get_major_ticks() + self.ax_i.yaxis.get_major_ticks():
+            tick.label1.set_fontproperties(self._tick_font)
+
+
+class CapacityLcdPlot(plotting.LcdPlot):
+    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC [%]）。横軸はメインのグラフと同じ"""
+
+    golden = True
+
+    def __init__(self, figure):
+        super().__init__(figure)
+        self.ax_v.set_title("残容量 [mAh]", loc="left", pad=6, color=C["lcd-label"], fontsize=self._head)
+        self.ax_v._sdl_line.set_color(C["lcd-value"])
+        self.ax_i._sdl_line.set_color(C["lcd-accent"])
+
+    def update_capacity(self, t: Sequence[float], rm: Sequence[float], soc: Sequence[float],
+                        full: float | None = None, span_hours: float | None = None, fit: bool = False,
+                        markers: Sequence[float] = ()) -> None:
+        """t: 経過時間 [s]、rm: 残容量 [mAh]、soc: SOC [%]、full: 満充電容量 [mAh]（上段の上限の目安）"""
+        self.update(t, rm, soc, None, None, span_hours, fit=fit, markers=markers, lower=SOC_LABEL)
+        finite = [x for x in rm if not math.isnan(x)]
+        raw = max(max(finite, default=0.0), full or 0.0, 100.0) * 1.05
+        step = nice_ceil(raw / 7)  # 目盛りは 8 本くらいまで（3000 mAh なら 0〜3500 を 500 ごと）
+        top = math.ceil(raw / step - 1e-9) * step
+        self.ax_v.set_ylim(0, top)
+        self.ax_v.yaxis.set_major_locator(FixedLocator([step * k for k in range(round(top / step) + 1)]))
+        self.ax_v.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:.0f}"))
+        self.ax_i.set_ylim(0, 100)
+        self.ax_i.yaxis.set_major_locator(FixedLocator([0, 25, 50, 75, 100]))
+        self.ax_i.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:.0f}"))
         for tick in self.ax_v.yaxis.get_major_ticks() + self.ax_i.yaxis.get_major_ticks():
             tick.label1.set_fontproperties(self._tick_font)
 

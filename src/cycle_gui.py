@@ -38,6 +38,7 @@ from display import DASH
 from gui import BoxEntry, FlatButton, InputError, LcdCanvas, LoadKey, Segmented, hline, parse_number, try_number
 from sdl_client import CONNECT_ERROR_MESSAGE, SDLClient, SDLError
 from theme import C, Fonts, px
+from capacity_window import CapacityWindow
 from wiring_dialog import WiringDialog
 
 log = logging.getLogger("sdl.cycle.gui")
@@ -122,14 +123,14 @@ class GaugeRowFont:
 
 
 VALUE_KEYS = ("v", "i", "p") + tuple(key for key, _ in GAUGE_CAPTIONS)
-GAUGE_NONE = {"gv": None, "gi": None, "soc": None, "soh": None, "temp": None}
+GAUGE_NONE = {"rm": None, "full": None, "gv": None, "gi": None, "soc": None, "soh": None, "temp": None}
 
 
 def gauge_values(g) -> dict:
     """BQ27426 の読み（GaugeReading または None）を画面の値にする"""
     if g is None:
         return dict(GAUGE_NONE)
-    return {"gv": g.voltage, "gi": g.current_ma, "soc": g.soc, "soh": g.soh, "temp": g.temperature}
+    return {"rm": g.remaining, "full": g.full, "gv": g.voltage, "gi": g.current_ma, "soc": g.soc, "soh": g.soh, "temp": g.temperature}
 
 
 class Pill:
@@ -175,6 +176,7 @@ class CycleApp:
         # 異常停止中（異常の内容）。解除するまで負荷 OFF・給電停止を保ち、知らせ直さない
         self.anomaly_lock: str | None = None
         self.wiring: WiringDialog | None = None   # 開いている配線チェックの画面
+        self.capacity: CapacityWindow | None = None  # 開いている容量・SOC のサブウィンドウ
 
         root.title(APP_TITLE)
         root.configure(bg=C["chassis"])
@@ -497,7 +499,9 @@ class CycleApp:
         self.csv_btn = FlatButton(bar, f, "CSV保存", self.on_save_csv, "primary", **opts)
         self.graph_btn = FlatButton(bar, f, "グラフ保存", self.on_save_graph, "akane", **opts)
         self.wiring_btn = FlatButton(bar, f, "配線チェック", self.on_wiring_check, **opts)
-        for k, b in enumerate((self.onoff_btn, self.csv_btn, self.graph_btn, self.wiring_btn)):
+        # 容量・SOC のサブウィンドウ（BQ27426 の残容量と SOC のグラフ）。いつでも開ける
+        self.capacity_btn = FlatButton(bar, f, "容量・SOC", self.on_capacity, **opts)
+        for k, b in enumerate((self.onoff_btn, self.csv_btn, self.graph_btn, self.wiring_btn, self.capacity_btn)):
             b.frame.pack(side="left", padx=(px(16) if k == 0 else px(12), 0))
         tk.Label(bar, text="横軸", font=f.ui_px(13), bg=C["panel"], fg=C["text-sub"]).pack(
             side="left", padx=(px(20), px(6)))
@@ -958,6 +962,7 @@ class CycleApp:
         self._graph_key = None
         self._set_state(STARTING)
         self._draw_graph(force=True)
+        self._update_capacity(force=True)
         self._run_bg(session.start, lambda _r: self._on_started(session), self._on_start_failed)
 
     def _on_started(self, session: CycleSession) -> None:
@@ -970,6 +975,7 @@ class CycleApp:
         self.session = None
         self._set_state(IDLE)
         self._draw_graph(force=True)
+        self._update_capacity(force=True)
         self._start_monitor()
         if not isinstance(exc, (CycleStartError, SDLError, ArduinoError)):
             log.error("試験開始で想定外のエラー", exc_info=exc)
@@ -1010,6 +1016,7 @@ class CycleApp:
             log.error("異常停止中にします: %s", self.anomaly_lock)
         self._set_state(DONE)
         self._draw_graph(force=True)
+        self._update_capacity(force=True)
         self._start_monitor()
         problems = [m for m in ([result.error] if result.error else []) + result.messages if m]
         n = len([r for r in result.records if r.discharge_mah is not None])
@@ -1096,6 +1103,7 @@ class CycleApp:
     def _graph_tick(self) -> None:
         try:
             self._draw_graph()
+            self._update_capacity()
             s = self.session
             if self.state == RUNNING and s is not None and s.start_monotonic is not None:
                 self._set_values(elapsed=time.monotonic() - s.start_monotonic)
@@ -1124,6 +1132,33 @@ class CycleApp:
         self.plot.update_cycle(t, v, gv, gi, cutoff, current, self.time_span, fit=fit, markers=markers)
         self.canvas.draw_idle()
 
+    # ================================================================== 容量・SOC
+    def on_capacity(self) -> None:
+        if self.capacity is not None and self.capacity.exists():
+            self.capacity.lift()
+            return
+        self.capacity = CapacityWindow(self.root, self.fonts, self._on_capacity_closed)
+        self._update_capacity(force=True)
+
+    def _on_capacity_closed(self) -> None:
+        self.capacity = None
+
+    def _update_capacity(self, force: bool = False) -> None:
+        """容量・SOC のサブウィンドウを今のデータで描き直す（開いているときだけ）"""
+        w = self.capacity
+        if w is None or not w.exists():
+            return
+        s = self.session
+        if s is not None:
+            t, rm, soc = s.capacity_data()
+            markers = s.markers()
+        else:
+            t, rm, soc, markers = [], [], [], []
+        full = self.values.get("full")
+        fit = self.time_span is None and s is not None and s.finished and len(t) >= 2
+        w.show_values(self.values.get("rm"), self.values.get("soc"), full)
+        w.update(t, rm, soc, full, self.time_span, fit, markers, force=force)
+
     def apply_span(self) -> None:
         try:
             span = gui.parse_span(self.span_var.get())
@@ -1135,6 +1170,7 @@ class CycleApp:
         if span != self.time_span:
             self.time_span = span
             self._draw_graph(force=True)
+            self._update_capacity(force=True)
 
     # ================================================================== 保存先・終了
     def on_browse(self) -> None:

@@ -764,3 +764,43 @@ def test_cycle_start_with_discharge(bench, tmp_path):
     d = {row[0]: row[1:] for row in read_csv(r.csv_path) if row}
     assert d["開始"] == ["放電から"] and d["最後に充電"] == ["しない"]
     assert not fake.load_on and not ard.charge_enabled
+
+
+def test_capacity_data_and_plot(bench, tmp_path):
+    """容量・SOC：試験中の BQ27426 の残容量と SOC を記録し、サブウィンドウのグラフに描ける"""
+    from matplotlib.figure import Figure
+
+    fake, ard = bench
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond())
+    s.start()
+    time.sleep(0.5)
+    s.request_stop()
+    s.wait(10)
+    t, rm, soc = s.capacity_data()
+    assert len(t) == len(rm) == len(soc) >= 2
+    assert all(0 <= x <= 100 for x in soc) and all(x > 0 for x in rm)
+    plot = cycle_plotting.CapacityLcdPlot(Figure(figsize=(7, 3.6)))
+    plot.update_capacity(t, rm, soc, full=3000)
+    assert plot.ax_v.get_ylim() == (0, 3500) and plot.ax_i.get_ylim() == (0, 100)
+    assert plot.ax_v.get_title(loc="left") == "残容量 [mAh]" and plot.ax_i.get_title(loc="left") == "SOC [%]"
+
+
+@needs_display
+def test_cycle_gui_capacity_window(cycle_app, bench):
+    """［容量・SOC］でサブウィンドウを開く。もう一度押すと同じウィンドウを前に出す。閉じられる"""
+    fake, ard = bench
+    app = cycle_app
+    assert app.capacity_btn.enabled
+    app.capacity_btn.invoke()
+    w = app.capacity
+    assert w is not None and w.exists()
+    app.capacity_btn.invoke()
+    assert app.capacity is w
+    app.ard_port_var.set(ard.url)
+    app.on_connect_arduino()
+    assert pump(app.root, lambda: app.values.get("rm") is not None)  # 待機中も残容量を読む
+    app._update_capacity(force=True)
+    assert w.labels["rm"][0]["text"] != "---" and w.labels["soc"][0]["text"].isdigit()
+    w.close()
+    assert app.capacity is None
