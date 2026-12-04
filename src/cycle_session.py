@@ -1,10 +1,11 @@
 """SDL_CycleLogger：充電（Arduino で BQ51013B の給電 ON）と放電（SDL の CC 放電）を交互にくり返す 1 回分の試験
 
-流れ（1 サイクル = 充電 → 放電）:
+流れ（1 サイクル = 充電 → 放電。start_with が放電なら 放電 → 充電）:
     充電: 負荷 OFF のまま給電 ON。BQ27426 の平均電流が charge_done_ma 以下の状態が charge_done_s 秒続く、
           または充電開始から charge_max_h 時間たったら給電 OFF
     放電: SDL の CC で放電し、終止電圧以下が連続 3 回で負荷 OFF
-    cycles 回くり返したら、final_charge なら最後にもう一度充電して終わる
+    休止: 充電と放電を切り替えるあいだ rest_s 秒、給電も負荷も止めて待つ（0 なら休止しない）
+    cycles 回くり返したら終わる。充電から始めるときは、final_charge なら最後にもう一度充電して終わる
 GUI（cycle_gui.py）から使う。測定は別スレッドで行い、進行は events（queue.Queue）で知らせる:
     ("sample", CycleSample) / ("phase", 区間) / ("status", str) / ("finished", CycleResult)
 """
@@ -32,6 +33,9 @@ log = logging.getLogger("sdl.cycle")
 
 PHASE_CHARGE = "充電"
 PHASE_DISCHARGE = "放電"
+PHASE_REST = "休止"            # 充電と放電を切り替えるあいだ（給電も負荷も止める）
+START_CHARGE = PHASE_CHARGE     # 充電から始める
+START_DISCHARGE = PHASE_DISCHARGE
 NAME_SUFFIX = "サイクル"        # 出力フォルダ・ファイル名の一番後ろ
 
 CHARGE_END_CURRENT = "電流"     # 充電電流がしきい値以下で続いた
@@ -75,6 +79,20 @@ class CycleConditions:
     number: str = ""
     max_voltage: float = 4.30      # 異常検知：電圧の上限 [V]
     max_temp: float = 50.0         # 異常検知：BQ27426 の温度の上限 [℃]
+    rest_s: float = 20.0           # 充電と放電を切り替えるあいだの休止 [s]（0 なら休止しない）
+    start_with: str = START_CHARGE  # 充電から始めるか（START_CHARGE）、放電から始めるか（START_DISCHARGE）
+
+    @property
+    def order(self) -> tuple[str, str]:
+        """1 サイクルの中の順番"""
+        if self.start_with == START_DISCHARGE:
+            return (PHASE_DISCHARGE, PHASE_CHARGE)
+        return (PHASE_CHARGE, PHASE_DISCHARGE)
+
+    @property
+    def ends_with_final_charge(self) -> bool:
+        """サイクル数を終えたあと、最後にもう一度充電する（充電から始めるときだけ）"""
+        return self.final_charge and self.start_with == START_CHARGE
 
 
 @dataclass
@@ -184,6 +202,7 @@ class CycleSession:
         self._gauge_invalid = 0
         self._gauge_resets: int | None = None  # BQ27426 のリセットの回数（スケッチ 1.5 以降が数える）
         self._below = 0
+        self._next_phase: str | None = None   # 休止のあとに始める区間
         # anomaly_limits はテストで待ち時間などを短くするとき。ふだんは電圧・温度の上限だけ試験条件から
         limits = anomaly_limits or AnomalyLimits(max_voltage=conditions.max_voltage, max_temp=conditions.max_temp)
         self._detector = AnomalyDetector(limits, conditions.current)
@@ -233,7 +252,7 @@ class CycleSession:
         second = [f"型番: {c.model}"] if c.model else []
         second += [f"放電電流: {c.current:.3f} A", f"終止電圧: {c.cutoff:.3f} V",
                    f"充電完了: {c.charge_done_ma:g} mA 以下 {c.charge_done_s:g} 秒 または {c.charge_max_h:g} 時間",
-                   f"{c.cycles} サイクル"]
+                   f"{c.cycles} サイクル（{c.start_with}から）", f"休止 {c.rest_s:g} 秒"]
         lines.append(" / ".join(second))
         done = [r for r in self.records if r.discharge_mah is not None]
         if done:
@@ -281,18 +300,20 @@ class CycleSession:
             raise CycleStartError(f"一時ファイルを作れません: {self.paths['partial']}（{e}）") from e
         self.start_time = start_time
         self.start_monotonic = time.monotonic()
+        first = c.order[0]
         try:
-            self._begin_charge(first=True)
+            self._start_phase(first)
         except (SDLError, ArduinoError) as e:
             self.arduino.charge_off_safely()
+            self.sdl.load_off_safely()
             self._writer.close()
             _unlink(self.paths["partial"])
             recorder.remove_dir_if_empty(self.run_dir)
             self._restore_von()
-            raise CycleStartError(f"充電を開始できません: {e}") from e
-        log.info("サイクル試験開始 %s 放電 %.3fA 終止 %.3fV 充電完了 %gmA/%gs 上限 %gh %d サイクル 最後に充電 %s",
-                 self.base_name, c.current, c.cutoff, c.charge_done_ma, c.charge_done_s, c.charge_max_h, c.cycles,
-                 c.final_charge)
+            raise CycleStartError(f"{first}を開始できません: {e}") from e
+        log.info("サイクル試験開始 %s 放電 %.3fA 終止 %.3fV 充電完了 %gmA/%gs 上限 %gh %d サイクル %sから 休止 %gs "
+                 "最後に充電 %s", self.base_name, c.current, c.cutoff, c.charge_done_ma, c.charge_done_s,
+                 c.charge_max_h, c.cycles, c.start_with, c.rest_s, c.ends_with_final_charge)
         self._thread = threading.Thread(target=self._run, name="cycle", daemon=True)
         self._thread.start()
 
@@ -322,12 +343,44 @@ class CycleSession:
         self.records.append(r)
         return r
 
-    def _begin_charge(self, first: bool = False) -> None:
-        self.arduino.set_charge(True)
-        self._charge_integrator = Integrator()
-        self._set_phase(PHASE_CHARGE)
-        log.info("%s サイクル目の充電を開始", self.cycle if not self.final_charging else "最後")
+    def _start_phase(self, phase: str) -> None:
+        """充電（給電 ON）か放電（負荷 ON）を始める。失敗したら SDLError・ArduinoError"""
+        where = "最後" if self.final_charging else self.cycle
+        if phase == PHASE_CHARGE:
+            self.arduino.set_charge(True)
+            self._charge_integrator = Integrator()
+        else:
+            self._integrator = Integrator()
+            self.sdl.set_load(True)
+            if not self.sdl.load_state():
+                raise SDLError("負荷が ON になりません。SDL の状態を確認してください")
+        self._set_phase(phase)  # 画面のお知らせは phase で出す
+        log.info("%s サイクル目の%sを開始", where, phase)
         self._sample()
+
+    def _after(self, ended: str) -> bool:
+        """充電・放電を終えたあと：休止をはさんで次の区間へ。試験が終わったら False"""
+        c = self.cond
+        if ended == c.order[1]:
+            self.cycle += 1
+        nxt = PHASE_DISCHARGE if ended == PHASE_CHARGE else PHASE_CHARGE
+        if self.cycle > c.cycles and not (nxt == PHASE_CHARGE and c.ends_with_final_charge and ended != PHASE_CHARGE):
+            self._finish(END_REASON_DONE)
+            return False
+        if c.rest_s > 0:
+            self._next_phase = nxt
+            self._set_phase(PHASE_REST)
+            log.info("休止 %gs（次は%s）", c.rest_s, nxt)
+            return self._sample() != "done"
+        return self._begin(nxt)
+
+    def _begin(self, phase: str) -> bool:
+        try:
+            self._start_phase(phase)
+        except (SDLError, ArduinoError) as e:
+            self._finish(END_REASON_ERROR, error=f"{phase}を開始できません: {e}")
+            return False
+        return not self.finished
 
     def _end_charge(self, reason: str) -> bool:
         """充電を終える（給電 OFF）。続けるなら放電へ。終了したら False"""
@@ -339,19 +392,7 @@ class CycleSession:
         r.charge_end = reason
         r.charge_mah = self._charge_integrator.mah
         log.info("充電完了（%s）%.0fs %.1fmAh", reason, r.charge_s, r.charge_mah)
-        if self.final_charging:
-            self._finish(END_REASON_DONE)
-            return False
-        try:
-            self._integrator = Integrator()
-            self.sdl.set_load(True)
-            if not self.sdl.load_state():
-                raise SDLError("負荷が ON になりません。SDL の状態を確認してください")
-        except SDLError as e:
-            self._finish(END_REASON_ERROR, error=f"放電を開始できません: {e}")
-            return False
-        self._set_phase(PHASE_DISCHARGE)  # 画面のお知らせは phase で出す
-        return self._sample() != "done"
+        return self._after(PHASE_CHARGE)
 
     def _end_discharge(self) -> bool:
         if not self.sdl.load_off_safely():
@@ -363,16 +404,7 @@ class CycleSession:
         g = self.latest.gauge if self.latest else None
         r.end_soc, r.soh, r.full = (g.soc, g.soh, g.full) if g else (None, None, None)
         log.info("%d サイクル目の放電完了 %.1fmAh", self.cycle, r.discharge_mah)
-        self.cycle += 1
-        if self.final_charging and not self.cond.final_charge:
-            self._finish(END_REASON_DONE)
-            return False
-        try:
-            self._begin_charge()
-        except ArduinoError as e:
-            self._finish(END_REASON_ERROR, error=f"充電を開始できません: {e}")
-            return False
-        return not self.finished
+        return self._after(PHASE_DISCHARGE)
 
     # ---- 測定スレッド ----
     def _run(self) -> None:
@@ -404,7 +436,10 @@ class CycleSession:
                 log.error("異常を検知して停止します: %s", anomaly)
                 self._finish(END_REASON_ANOMALY, error=anomaly)
                 return
-            if self.phase == PHASE_CHARGE:
+            if self.phase == PHASE_REST:
+                if time.monotonic() - self.phase_start >= c.rest_s - 1e-6 and not self._begin(self._next_phase):
+                    return
+            elif self.phase == PHASE_CHARGE:
                 reason = self._charge_done(s)
                 if reason and not self._end_charge(reason):
                     return
@@ -505,7 +540,7 @@ class CycleSession:
             mah, wh = self._integrator.add(elapsed, m.current, m.power)
         else:
             mah, wh = 0.0, 0.0
-            if gauge is not None:
+            if gauge is not None and self.phase == PHASE_CHARGE:
                 i = max(gauge.current_ma, 0.0) / 1000
                 self._charge_integrator.add(elapsed, i, i * gauge.voltage)
         sample = CycleSample(timestamp, elapsed, self.cycle, self.phase, m.voltage, m.current, m.power, mah, wh,
@@ -664,7 +699,9 @@ def info_rows(session: CycleSession, result: CycleResult) -> list[list[str]]:
         ["充電完了時間[s]", f"{c.charge_done_s:g}"],
         ["充電上限[h]", f"{c.charge_max_h:g}"],
         ["サイクル数", str(c.cycles)],
-        ["最後に充電", "する" if c.final_charge else "しない"],
+        ["開始", f"{c.start_with}から"],
+        ["休止[s]", f"{c.rest_s:g}"],
+        ["最後に充電", "する" if c.ends_with_final_charge else "しない"],
         ["異常検知 電圧上限[V]", f"{c.max_voltage:.2f}"],
         ["異常検知 温度上限[℃]", f"{c.max_temp:g}"],
         ["取得周期[s]", recorder.format_interval(c.interval)],

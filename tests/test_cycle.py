@@ -36,7 +36,7 @@ def clients(sdl_fake, ard):
 def cond(**kw):
     base = dict(model="NCR18650B", current=1.0, cutoff=3.0, interval=0.1,
                 charge_done_ma=10, charge_done_s=0.3, charge_max_h=1.0, cycles=2, final_charge=True, von=2.9,
-                number="7")
+                number="7", rest_s=0)
     base.update(kw)
     return CycleConditions(**base)
 
@@ -319,8 +319,8 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
     ard.soh = -1  # BQ27426 がまだ SOH を求めていない
     assert pump(app.root, lambda: app.values["soh"] is None)
     gauge = app.value_fonts[1]
-    gauge.fit(300)  # 狭い枠では数字を小さくする
-    assert gauge.size < gauge.full and gauge.font.measure(gauge.sample) <= 300 / gauge.columns
+    gauge.fit(600)  # 狭い枠では数字を小さくする
+    assert gauge.size < gauge.full and gauge.font.measure(gauge.sample) <= 600 / gauge.columns
     gauge.fit(2000)
     assert gauge.size == gauge.full
     assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_サイクル.csv"
@@ -705,3 +705,47 @@ def test_cycle_logs_gauge_reset(bench, tmp_path, caplog):
         if kind == "status":
             statuses.append(payload)
     assert any("1 回目" in t for t in statuses)
+
+
+def test_cycle_rest_between_phases(bench, tmp_path):
+    """切替の休止：充電と放電のあいだに 給電 OFF・負荷 OFF で休止をはさむ（CSV の区間は「休止」）"""
+    fake, ard = bench
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False, rest_s=0.5))
+    phases = []
+    s.start()
+    while not s.finished:
+        if s.phase and (not phases or phases[-1] != s.phase):
+            phases.append(s.phase)
+            if s.phase == "休止":
+                assert not fake.load_on and not ard.charge_enabled
+        time.sleep(0.02)
+    r = s.wait(10)
+    assert r.end_reason == "完了"
+    assert phases == ["充電", "休止", "放電"]
+    rows = read_csv(r.csv_path)
+    d = {row[0]: row[1:] for row in rows if row}
+    assert d["休止[s]"] == ["0.5"] and d["開始"] == ["充電から"]
+    assert any(len(row) > 3 and row[3] == "休止" for row in rows)
+
+
+def test_cycle_start_with_discharge(bench, tmp_path):
+    """放電から始める：1 サイクル = 放電 → 充電。最後に充電はしない（充電で終わるため）"""
+    fake, ard = bench
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=2, final_charge=True, start_with="放電", rest_s=0.2))
+    phases = []
+    s.start()
+    assert fake.load_on and not ard.charge_enabled  # 放電から始まる
+    while not s.finished:
+        if s.phase and (not phases or phases[-1] != s.phase):
+            phases.append(s.phase)
+        time.sleep(0.02)
+    r = s.wait(10)
+    assert r.end_reason == "完了"
+    assert phases == ["放電", "休止", "充電", "休止", "放電", "休止", "充電"]
+    assert [rec.cycle for rec in r.records] == [1, 2]
+    assert all(rec.discharge_mah and rec.charge_s is not None for rec in r.records)
+    d = {row[0]: row[1:] for row in read_csv(r.csv_path) if row}
+    assert d["開始"] == ["放電から"] and d["最後に充電"] == ["しない"]
+    assert not fake.load_on and not ard.charge_enabled

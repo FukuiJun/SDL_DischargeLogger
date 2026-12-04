@@ -7,6 +7,7 @@
     区間   見るもの
     放電   給電を止めているのに充電電流が流れている：BQ27426 の電流 + SDL の放電電流 > 充電もれの許容
     充電   負荷を OFF にしているのに放電電流が流れている：SDL の電流 > 負荷もれの許容、または BQ27426 が放電を示す
+    休止   給電も負荷も止めているのに、充電電流（BQ27426 > 充電もれの許容）か放電電流（SDL > 負荷もれの許容）が流れている
     両方   電圧が上限以上になった（SDL・BQ27426 の高いほう）／BQ27426 の温度が上限以上になった／
            BQ27426 を読めない状態が gauge_lost 回続いた（通信の途絶）
 Arduino の給電の状態（CHG?）が指示と違うことは cycle_session.py で確かめる（通信が要るため）。
@@ -20,6 +21,7 @@ from arduino_client import GaugeReading
 
 PHASE_CHARGE = "充電"
 PHASE_DISCHARGE = "放電"
+PHASE_REST = "休止"
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,13 @@ class AnomalyDetector:
                 elif gauge is not None and gauge.current_ma < -lim.leak_charge_ma:
                     found["load_leak"] = (f"負荷を OFF にしているのに電池から放電しています（BQ27426 "
                                           f"{gauge.current_ma:+.0f} mA）。SDL と回路の配線を確認してください")
+            if phase == PHASE_REST:
+                if gauge is not None and gauge.current_ma > lim.leak_charge_ma:
+                    found["charge_leak"] = (f"休止中（給電停止）なのに充電電流が流れています（BQ27426 {gauge.current_ma:+.0f} mA）。"
+                                            "BQ51013B の EN1/EN2 と送電器を確認してください")
+                if sdl_current is not None and sdl_current > lim.leak_load_a:
+                    found["load_leak"] = (f"休止中（負荷 OFF）なのに放電電流が流れています（SDL {sdl_current:.3f} A）。"
+                                          "SDL の状態と配線を確認してください")
         for key in list(self._counts):
             if key not in found:
                 self._counts[key] = 0
