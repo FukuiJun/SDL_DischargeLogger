@@ -1,0 +1,124 @@
+"""SDL_CycleLogger のグラフ（上段: 電圧 SDL・BQ27426、下段: BQ27426 の電流 [mA]（充電 +／放電 −））
+
+画面・PNG の見た目は plotting.py（SDL_DischargeLogger）と同じで、次を足す:
+    上段に BQ27426 の電圧（細い線）、下段は 0 を中心にした上下対称の軸（充電はプラス、放電はマイナス）
+"""
+
+from __future__ import annotations
+
+import bisect
+import math
+from pathlib import Path
+from typing import Sequence
+
+from matplotlib.ticker import FixedLocator, FuncFormatter
+
+import plotting
+from theme import C, GOLDEN
+
+LOWER = "電流 [mA]（充電 +／放電 −）"
+SOC_LABEL = "SOC [%]"
+
+
+def current_ylim(set_current: float | None, gauge_ma: Sequence[float]) -> float:
+    """下段（mA）の上下の幅。放電電流の設定とデータの大きいほうの 1.1 倍を、きりのよい値（1・2・2.5・5 × 10^n）に
+    切り上げる（最低 100 mA）。目盛りはその半分ごと"""
+    top = (set_current or 0.0) * 1000
+    finite = [abs(x) for x in gauge_ma if not math.isnan(x)]
+    if finite:
+        top = max(top, max(finite))
+    return nice_ceil(max(top * 1.1, 100.0))
+
+
+def nice_ceil(x: float) -> float:
+    """x 以上で、1・2・2.5・5 × 10^n のうち最小の値"""
+    mag = 10 ** math.floor(math.log10(x))
+    for m in (1, 2, 2.5, 5, 10):
+        if m * mag >= x - 1e-9:
+            return m * mag
+    return 10 * mag
+
+
+def _visible(t: Sequence[float], ys: Sequence[float], xmin_h: float):
+    """横軸の範囲に入る点（左端の外の 1 点は残す）を間引いて返す（横軸は時間）"""
+    start = max(bisect.bisect_left(t, xmin_h * 3600) - 1, 0) if xmin_h > 0 else 0
+    xs, vs = plotting.decimate(t[start:], ys[start:])
+    return [x / 3600 for x in xs], vs
+
+
+def _finish_axes(ax_v, ax_i, t, v, gv, gi, cutoff, set_current) -> None:
+    xmin = ax_i.get_xlim()[0]
+    xs, ys = _visible(t, gv, xmin)
+    ax_v._sdl_gauge.set_data(xs, ys)
+    finite = [x for x in list(v) + list(gv) if not math.isnan(x)]
+    lo, hi, ticks = plotting.voltage_axis(cutoff, finite)
+    ax_v.set_ylim(lo, hi)
+    ax_v.yaxis.set_major_locator(FixedLocator(ticks))
+    top = current_ylim(set_current, gi)
+    ax_i.set_ylim(-top, top)
+    ax_i.yaxis.set_major_locator(FixedLocator([-top, -top / 2, 0.0, top / 2, top]))
+    ax_i.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:+.0f}" if y else "0"))
+
+
+class CycleLcdPlot(plotting.LcdPlot):
+    """画面の 2 段グラフ（plotting.LcdPlot に BQ27426 の電圧と上下対称の電流軸を足したもの）"""
+
+    golden = True  # 電圧グラフ : 電流グラフ = 黄金比
+
+    def __init__(self, figure):
+        super().__init__(figure)
+        (self.ax_v._sdl_gauge,) = self.ax_v.plot([], [], color=C["lcd-white"], linewidth=1.0, alpha=0.75)
+        self.ax_i._sdl_zero = self.ax_i.axhline(0.0, color=C["lcd-label"], linewidth=0.8, alpha=0.6)
+
+    def update_cycle(self, t: Sequence[float], v: Sequence[float], gv: Sequence[float], gi: Sequence[float],
+                     cutoff: float | None, set_current: float | None, span_hours: float | None = None,
+                     fit: bool = False, markers: Sequence[float] = ()) -> None:
+        """t: 経過時間 [s]、v: SDL の電圧、gv: BQ27426 の電圧、gi: BQ27426 の電流 [mA]、set_current: 放電電流 [A]"""
+        self.update(t, v, gi, cutoff, None, span_hours, fit=fit, markers=markers, lower=LOWER)
+        _finish_axes(self.ax_v, self.ax_i, t, v, gv, gi, cutoff, set_current)
+        for tick in self.ax_v.yaxis.get_major_ticks() + self.ax_i.yaxis.get_major_ticks():
+            tick.label1.set_fontproperties(self._tick_font)
+
+
+class CapacityLcdPlot(plotting.LcdPlot):
+    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC [%]）。横軸はメインのグラフと同じ"""
+
+    golden = True
+
+    def __init__(self, figure):
+        super().__init__(figure)
+        self.ax_v.set_title("残容量 [mAh]", loc="left", pad=6, color=C["lcd-label"], fontsize=self._head)
+        self.ax_v._sdl_line.set_color(C["lcd-value"])
+        self.ax_i._sdl_line.set_color(C["lcd-accent"])
+
+    def update_capacity(self, t: Sequence[float], rm: Sequence[float], soc: Sequence[float],
+                        full: float | None = None, span_hours: float | None = None, fit: bool = False,
+                        markers: Sequence[float] = ()) -> None:
+        """t: 経過時間 [s]、rm: 残容量 [mAh]、soc: SOC [%]、full: 満充電容量 [mAh]（上段の上限の目安）"""
+        self.update(t, rm, soc, None, None, span_hours, fit=fit, markers=markers, lower=SOC_LABEL)
+        finite = [x for x in rm if not math.isnan(x)]
+        raw = max(max(finite, default=0.0), full or 0.0, 100.0) * 1.05
+        step = nice_ceil(raw / 7)  # 目盛りは 8 本くらいまで（3000 mAh なら 0〜3500 を 500 ごと）
+        top = math.ceil(raw / step - 1e-9) * step
+        self.ax_v.set_ylim(0, top)
+        self.ax_v.yaxis.set_major_locator(FixedLocator([step * k for k in range(round(top / step) + 1)]))
+        self.ax_v.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:.0f}"))
+        self.ax_i.set_ylim(0, 100)
+        self.ax_i.yaxis.set_major_locator(FixedLocator([0, 25, 50, 75, 100]))
+        self.ax_i.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:.0f}"))
+        for tick in self.ax_v.yaxis.get_major_ticks() + self.ax_i.yaxis.get_major_ticks():
+            tick.label1.set_fontproperties(self._tick_font)
+
+
+def render_png(path: Path, t: Sequence[float], v: Sequence[float], gv: Sequence[float], gi: Sequence[float],
+               cutoff: float | None, set_current: float | None, title_lines: list[str],
+               markers: Sequence[float] = ()):
+    """1600×1000 px の白背景 PNG（横軸は測定全体）。上段は SDL（青）と BQ27426（灰）の電圧、下段は BQ27426 の電流"""
+    def add(fig, ax_v, ax_i):
+        (ax_v._sdl_gauge,) = ax_v.plot([], [], color="#6a7076", linewidth=1.2)
+        ax_i.axhline(0.0, color=C["png-text"], linewidth=0.8)
+        _finish_axes(ax_v, ax_i, t, v, gv, gi, cutoff, set_current)
+        ax_v.legend([ax_v._sdl_line, ax_v._sdl_gauge], ["SDL", "BQ27426"], loc="upper right", fontsize=11)
+
+    return plotting.render_png(path, t, v, gi, cutoff, None, title_lines, markers=markers, lower=LOWER,
+                               before_save=add, upper_ratio=GOLDEN)  # 電圧 : 電流 = 黄金比

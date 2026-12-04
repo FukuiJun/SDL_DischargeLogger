@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<!-- SDL_CycleLogger アイコン（液晶に充電・放電の循環矢印）。PNG/ICO は tools/make_icon.py cycle で作る -->
+<rect x="24" y="24" width="464" height="464" rx="40" fill="#9aa1a8"/>
+<rect x="40" y="40" width="432" height="432" rx="26" fill="#e3e6e9"/>
+<rect x="84" y="96" width="344" height="264" rx="10" fill="#2a2d30"/>
+<rect x="104" y="116" width="304" height="224" rx="4" fill="#050505"/>
+<path d="M347.1 215.2 A92 92 0 0 0 176.3 182.0 L157.3 171.0 L182.7 238.3 L226.6 211.0 L207.5 200.0 A56 56 0 0 1 311.5 220.2 Z" fill="#f4823b"/>
+<path d="M164.9 240.8 A92 92 0 0 0 335.7 274.0 L354.7 285.0 L329.3 217.7 L285.4 245.0 L304.5 256.0 A56 56 0 0 1 200.5 235.8 Z" fill="#fcb63c"/>
+<g fill="#b9bec3" stroke="#9aa1a8" stroke-width="3">
+<rect x="106" y="398" width="34" height="26" rx="6"/>
+<rect x="150" y="398" width="34" height="26" rx="6"/>
+<rect x="194" y="398" width="34" height="26" rx="6"/>
+</g>
+<circle cx="325" cy="411" r="28" fill="#d23a2f" stroke="#f4f5f6" stroke-width="6"/>
+<circle cx="397" cy="411" r="28" fill="#1d1f21" stroke="#f4f5f6" stroke-width="6"/>
+</svg>
