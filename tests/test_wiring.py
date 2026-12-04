@@ -103,3 +103,40 @@ def test_i2c_hint_by_reason():
     assert "スケッチ 1.2 以降" in i2c_hint("BQ27426 を読めません: I2C")  # 古いスケッチ
     every = "I2C " + " ".join(f"0x{a:02X}" for a in range(1, 127))
     assert "SDA が LOW（0 V）のまま" in i2c_hint("BQ27426 を読めません: I2C NACK_DATA 0x04", every)
+
+
+def test_step_mode_pauses_before_each_item_and_reports_gauge(bench):
+    """1 項目ずつ：各項目の前で止まり、そのときに BQ27426 を読めるかを渡す。止まっている間は進まない"""
+    import threading
+    import time
+
+    fake, ard, sdl, a = bench
+    pauses = []
+    check = None
+
+    def on_pause(key, gauge, holding):
+        pauses.append((key, gauge, holding))
+        if key == "charge_stop":
+            ard.gauge_ok = False  # 充電のあとに BQ27426 が読めなくなった、という状況を作る
+        threading.Timer(0.05, check.proceed).start()
+
+    check = WiringCheck(sdl, a, cutoff=3.0, timing_scale=K, step=True, on_pause=on_pause)
+    result = check.run()
+    keys = [k for k, _, _ in pauses]
+    assert keys == ["sdl", "i2c", "voltage", "charge", "charge_stop", "discharge", "discharge_stop"]
+    assert pauses[0][1].startswith("BQ27426: 読めます")
+    assert pauses[4][2] == "給電 ON のまま待っています"  # 充電の停止の前は給電 ON のまま
+    assert pauses[6][2].startswith("負荷 ON（0.100 A）")
+    assert pauses[5][1].startswith("BQ27426: 読めません") and "NACK_ADDR" in pauses[5][1]
+    assert result.after.startswith("BQ27426: 読めません")
+    assert "給電を止めたあと BQ27426 を読めなくなりました" in result.items[5].hint
+    assert not fake.load_on and not ard.charge_enabled
+
+    # 止まっている間に［止める］を押すと、すぐ終わって 負荷 OFF・給電 OFF
+    ard.gauge_ok = True
+    check = WiringCheck(sdl, a, cutoff=3.0, timing_scale=K, step=True,
+                        on_pause=lambda key, g, h: check.request_stop() if key == "charge_stop" else check.proceed())
+    t0 = time.monotonic()
+    result = check.run()
+    assert result.stopped and time.monotonic() - t0 < 10
+    assert not ard.charge_enabled and not fake.load_on

@@ -797,7 +797,7 @@ class CycleApp:
         self.wiring = None
         self._refresh()
 
-    def _begin_wiring(self, on_update):
+    def _begin_wiring(self, on_update, step: bool = False, on_pause=None):
         """［チェック開始］：充電・放電を少し行うので、異常停止中なら解除を確かめ、待機中の表示を止める"""
         if not self.ready or self.state not in (IDLE, DONE):
             return None
@@ -814,7 +814,7 @@ class CycleApp:
         self._idle_counts = {"charge": 0, "load": 0}
         self.message("配線チェック中です（充電・放電を少し行います）")
         return wiring_check.WiringCheck(self.sdl, self.arduino, cutoff=cutoff, max_voltage=max_v,
-                                        on_update=on_update)
+                                        on_update=on_update, step=step, on_pause=on_pause)
 
     def _end_wiring(self, result) -> None:
         self.message(result.summary(), "info" if result.ok else "warn" if result.stopped else "error")

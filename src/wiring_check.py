@@ -56,6 +56,7 @@ class CheckItem:
 class CheckResult:
     items: list[CheckItem] = field(default_factory=list)
     stopped: bool = False   # 途中で止めた
+    after: str = ""         # 1 項目ずつのとき、最後の項目のあとの BQ27426 の状態
 
     @property
     def ok(self) -> bool:
@@ -117,16 +118,49 @@ class WiringCheck:
     """on_update(item) は項目の状態が変わるたびに（作業用のスレッドから）呼ばれる"""
 
     def __init__(self, sdl, arduino, *, cutoff: float, max_voltage: float = 4.30,
-                 test_current: float = TEST_CURRENT, on_update=None, timing_scale: float = 1.0):
+                 test_current: float = TEST_CURRENT, on_update=None, timing_scale: float = 1.0,
+                 step: bool = False, on_pause=None):
         self.sdl, self.arduino = sdl, arduino
         self.cutoff, self.max_voltage, self.test_current = cutoff, max_voltage, test_current
         self.on_update = on_update or (lambda item: None)
         self.k = timing_scale  # テストで待ち時間を縮める
         self.items = {key: CheckItem(key, name) for key, name in ITEMS}
         self._stop = threading.Event()
+        # 1 項目ずつ進める：各項目の前で止まり、on_pause(次の項目, BQ27426 の状態, 保っている状態) を呼んで
+        # proceed() を待つ（充電・放電のどの操作のあとに BQ27426 が読めなくなるかを切り分けるため）
+        self.step = step
+        self.on_pause = on_pause or (lambda key, gauge, holding: None)
+        self._next = threading.Event()
+        self._started = False
 
     def request_stop(self) -> None:
         self._stop.set()
+
+    def proceed(self) -> None:
+        """1 項目ずつのとき、次の項目へ進む"""
+        self._next.set()
+
+    def gauge_status(self) -> str:
+        """いま BQ27426 を読めるか（1 項目ずつのときに止まっている間の表示用）"""
+        try:
+            g = self.arduino.read_gauge()
+        except ArduinoError as e:
+            return f"BQ27426: 読めません（{str(e).replace('BQ27426 を読めません: ', '')}）"
+        return f"BQ27426: 読めます（{g.voltage:.3f} V / {g.current_ma:+.0f} mA）"
+
+    def _gate(self, key: str) -> None:
+        """1 項目ずつのとき、この項目の前で止まる（最初の項目の前では止まらない）"""
+        self._check_stop()
+        if not self.step or not self._started:
+            self._started = True
+            return
+        holding = {"charge_stop": "給電 ON のまま待っています",
+                   "discharge_stop": f"負荷 ON（{self.test_current:.3f} A）のまま待っています"}.get(key, "")
+        self._next.clear()  # on_pause の中ですぐ proceed() されても取りこぼさないよう、先に戻しておく
+        self.on_pause(key, self.gauge_status(), holding)
+        while not self._next.wait(0.1):
+            self._check_stop()
+        self._check_stop()
 
     # ------------------------------------------------------------------
     def run(self) -> CheckResult:
@@ -158,6 +192,8 @@ class WiringCheck:
                 von_prev = self._von_before()
                 self._check_discharge(gauge is not None)
                 self._check_discharge_stop(gauge is not None)
+            if self.step:
+                result.after = self.gauge_status()
         except _Stopped:
             result.stopped = True
             for item in self.items.values():
@@ -202,6 +238,7 @@ class WiringCheck:
 
     # ---- 1〜4 ----
     def _check_arduino(self) -> bool:
+        self._gate("arduino")
         self._check_stop()
         self._set("arduino", RUNNING)
         try:
@@ -218,6 +255,7 @@ class WiringCheck:
         return True
 
     def _check_sdl(self) -> bool:
+        self._gate("sdl")
         self._check_stop()
         self._set("sdl", RUNNING)
         try:
@@ -230,6 +268,7 @@ class WiringCheck:
         return True
 
     def _check_i2c(self) -> GaugeReading | None:
+        self._gate("i2c")
         self._check_stop()
         self._set("i2c", RUNNING)
         try:
@@ -256,6 +295,7 @@ class WiringCheck:
         return reply if reply.upper().startswith("I2C") else ""
 
     def _check_voltage(self, g: GaugeReading) -> bool:
+        self._gate("voltage")
         self._check_stop()
         self._set("voltage", RUNNING)
         try:
@@ -282,6 +322,7 @@ class WiringCheck:
 
     # ---- 5・6 充電 ----
     def _check_charge(self) -> None:
+        self._gate("charge")
         self._check_stop()
         self._set("charge", RUNNING, "給電 ON（最大 10 秒）")
         try:
@@ -306,6 +347,7 @@ class WiringCheck:
                       "BQ51013B の出力 → 充電 IC → 電池 の配線を確認してください")
 
     def _check_charge_stop(self) -> None:
+        self._gate("charge_stop")
         self._check_stop()
         self._set("charge_stop", RUNNING, "給電 OFF（最大 10 秒）")
         try:
@@ -322,8 +364,12 @@ class WiringCheck:
             self._set("charge_stop", OK, f"BQ27426 {g.current_ma:+.0f} mA")
             return
         last = self._read()
-        ma = f"BQ27426 {last.current_ma:+.0f} mA" if last else "BQ27426 を読めません"
-        self._set("charge_stop", NG, ma,
+        if last is None:
+            self._set("charge_stop", NG, "BQ27426 を読めません",
+                      "給電を止めたあと BQ27426 を読めなくなりました。BQ27426 の GND（VSS）・電源（BAT）と、"
+                      "給電の ON/OFF のときの電圧の揺れを確認してください")
+            return
+        self._set("charge_stop", NG, f"BQ27426 {last.current_ma:+.0f} mA",
                   "給電を止めても充電電流が流れています。EN1・EN2 が HIGH になるか（2N3904・プルアップ）を確認してください")
 
     def _poll_gauge(self, cond, timeout: float) -> GaugeReading | None:
@@ -346,6 +392,7 @@ class WiringCheck:
             return None
 
     def _check_discharge(self, with_gauge: bool) -> None:
+        self._gate("discharge")
         self._check_stop()
         if self.items["voltage"].status == WARN and "終止電圧" in self.items["voltage"].hint:
             self._skip("discharge", "電池電圧が終止電圧以下のため")
@@ -399,6 +446,7 @@ class WiringCheck:
         return abs(g.current_ma - expect) <= max(abs(expect) * 0.3, 20.0)
 
     def _check_discharge_stop(self, with_gauge: bool) -> None:
+        self._gate("discharge_stop")
         self._check_stop()
         if self.items["discharge"].status == SKIP:
             self._skip("discharge_stop", "放電の確認をしていないため")

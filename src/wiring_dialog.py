@@ -75,8 +75,15 @@ class WiringDialog:
             self.rows[key] = (badge, detail, hint)
             self._show(wc.CheckItem(key, name))
 
+        # 1 項目ずつ進める（充電・放電のどの操作のあとに BQ27426 が読めなくなるかを切り分ける）
+        self.step_var = tk.BooleanVar(value=False)
+        self.step_chk = tk.Checkbutton(body, text="1 項目ずつ進める（各項目の前で止まり、BQ27426 を読めるかを表示します）",
+                                       variable=self.step_var, font=f.ui_px(13), bg=bg, fg=C["text-sub"],
+                                       activebackground=bg, highlightthickness=0, anchor="w")
+        self.step_chk.pack(anchor="w", pady=(px(10), 0))
+
         foot = tk.Frame(body, bg=bg)
-        foot.pack(fill="x", pady=(px(14), 0))
+        foot.pack(fill="x", pady=(px(10), 0))
         self.summary = tk.Label(foot, text="［チェック開始］を押すと始まります", font=f.ui_px(13, True), bg=bg,
                                 fg=C["text-sub"], anchor="w")
         self.summary.pack(side="left", fill="x", expand=True)
@@ -85,6 +92,10 @@ class WiringDialog:
         self.start_btn = FlatButton(foot, f, "チェック開始", self.on_start_stop, "primary", height=36, size=14,
                                     padx=18)
         self.start_btn.frame.pack(side="right", padx=(0, px(10)))
+        self.next_btn = FlatButton(foot, f, "次へ", self.on_next, "primary", height=36, size=14, padx=18)
+        self.next_btn.frame.pack(side="right", padx=(0, px(10)))
+        self.next_btn.set_enabled(False)
+        self.summary.configure(wraplength=px(330), justify="left")
 
         win.update_idletasks()
         x = root.winfo_rootx() + max((root.winfo_width() - win.winfo_reqwidth()) // 2, 0)
@@ -115,7 +126,9 @@ class WiringDialog:
             self.start_btn.set_enabled(False)
             self.summary.configure(text="止めています…（負荷 OFF・給電 OFF にします）", fg=C["text-sub"])
             return
-        check = self.on_start(lambda item: self.ui_queue.put((self._on_update, (wc.CheckItem(**vars(item)),))))
+        check = self.on_start(lambda item: self.ui_queue.put((self._on_update, (wc.CheckItem(**vars(item)),))),
+                              self.step_var.get(),
+                              lambda key, gauge, holding: self.ui_queue.put((self._on_pause, (key, gauge, holding))))
         if check is None:
             return
         self.check = check
@@ -124,8 +137,26 @@ class WiringDialog:
             self._show(wc.CheckItem(key, name))
         self.start_btn.button.configure(text="止める")
         self.close_btn.set_enabled(False)
+        self.step_chk.configure(state="disabled")
         self.summary.configure(text="確認しています…", fg=C["accent-blue"])
         threading.Thread(target=self._worker, args=(check,), name="wiring-check", daemon=True).start()
+
+    def _on_pause(self, key: str, gauge: str, holding: str) -> None:
+        """1 項目ずつのとき：次の項目の前で止まった"""
+        if self.check is None or not self.win.winfo_exists():
+            return
+        name = dict(wc.ITEMS)[key]
+        lines = [f"次: {name}", gauge] + ([holding] if holding else [])
+        ok = gauge.startswith("BQ27426: 読めます")
+        self.summary.configure(text="\n".join(lines), fg=C["text-sub"] if ok else C["danger"])
+        self.next_btn.set_enabled(True)
+
+    def on_next(self) -> None:
+        if self.check is None:
+            return
+        self.next_btn.set_enabled(False)
+        self.summary.configure(text="確認しています…", fg=C["accent-blue"])
+        self.check.proceed()
 
     def _worker(self, check: wc.WiringCheck) -> None:
         result = check.run()
@@ -141,7 +172,14 @@ class WiringDialog:
         if self.win.winfo_exists():
             ng = any(i.status == wc.NG for i in result.items)
             color = C["danger"] if ng else C["text-sub"] if result.stopped else "#2e7d32"
-            self.summary.configure(text=result.summary().replace("配線チェック: ", ""), fg=color)
+            text = result.summary().replace("配線チェック: ", "")
+            if result.after:
+                text += "\n終わったあと " + result.after
+                if not result.after.startswith("BQ27426: 読めます"):
+                    color = C["danger"]
+            self.summary.configure(text=text, fg=color)
+            self.next_btn.set_enabled(False)
+            self.step_chk.configure(state="normal")
             self.start_btn.button.configure(text="もう一度")
             self.start_btn.set_enabled(True)
             self.close_btn.set_enabled(True)
