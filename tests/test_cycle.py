@@ -315,12 +315,15 @@ def test_cycle_gui_needs_both_connections(cycle_app, bench, tmp_path):
     assert app.state_label["text"] == "待機中" and app.onoff_btn.enabled
     assert pump(app.root, lambda: app.values["soc"] is not None)  # 待機中も BQ27426 を読む
     texts = {k: app.value_labels[k]["text"] for k in ("soc", "soh", "temp")}
-    assert texts["soh"] == "97 %" and texts["temp"] in ("25.0 ℃", "25.1 ℃") and texts["soc"].endswith(" %")
+    units = {k: app.unit_labels[k]["text"] for k in ("soc", "soh", "temp")}
+    assert texts["soh"] == "97" and texts["temp"] in ("25.0", "25.1") and texts["soc"].isdigit()
+    assert units == {"soc": "%", "soh": "%", "temp": "℃"}  # 単位は小さい文字で別に出す
     ard.soh = -1  # BQ27426 がまだ SOH を求めていない
     assert pump(app.root, lambda: app.values["soh"] is None)
     gauge = app.value_fonts[1]
     gauge.fit(500)  # 狭い枠では、下段の 6 列の値が全部収まる大きさまで小さくする
-    widths = {k: gauge.font.measure(s) for k, s in __import__("cycle_gui").GAUGE_SAMPLES.items()}
+    widths = {k: gauge.font.measure(n) + gauge.unit_font.measure(u)
+              for k, (n, u) in __import__("cycle_gui").GAUGE_SAMPLES.items()}
     assert gauge.size < gauge.full and sum(widths.values()) <= 500
     assert widths["soc"] < widths["gi"]  # SOC・SOH の列は電流の列より狭い
     gauge.fit(2000)

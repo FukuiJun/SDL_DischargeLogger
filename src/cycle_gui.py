@@ -84,33 +84,43 @@ def fmt_temperature(c: float) -> str:
 
 # 下段の BQ27426 の値と見出し（経過時間も同じ段に並べる）
 GAUGE_CAPTIONS = (("gv", "ゲージ電圧"), ("gi", "ゲージ電流"), ("soc", "SOC"), ("soh", "SOH"), ("temp", "温度"), ("elapsed", "経過時間"))
-# 下段の各列のいちばん長い値。列の幅はこの文字の幅に比例させる（SOC・SOH は狭く、電圧・電流・経過時間は広く）
-GAUGE_SAMPLES = {"gv": "0.000 V", "gi": "-0000 mA", "soc": "100 %", "soh": "100 %", "temp": "00.0 ℃",
-                 "elapsed": "00:00:00"}
+# 下段の各列のいちばん長い値（数字, 単位）。列の幅はこの幅に比例させる（SOC・SOH は狭く、電圧・電流・経過時間は広く）。
+# 単位は数字より小さい文字で出す
+GAUGE_SAMPLES = {"gv": ("0.000", "V"), "gi": ("-0000", "mA"), "soc": ("100", "%"), "soh": ("100", "%"),
+                 "temp": ("00.0", "℃"), "elapsed": ("00:00:00", "")}
+UNIT_SCALE = 0.55  # 単位の文字の大きさ（数字に対する比）
+UNIT_GAP = 3       # 数字と単位の間 [px]
 GAUGE_GAP = 10  # 下段の列の間 [px]
 
 
 class GaugeRowFont:
-    """下段の数字の文字。列の幅を各列のいちばん長い値の幅に比例させ、狭い枠では全部が収まる大きさまで小さくする"""
+    """下段の数字と単位の文字。列の幅を各列のいちばん長い値の幅に比例させ、狭い枠では全部が収まる大きさまで小さくする"""
 
     def __init__(self, root, fonts: Fonts, size: int):
         self.font = gui.tkfont.Font(root=root, font=fonts.num_px(size))
+        self.unit_font = gui.tkfont.Font(root=root, font=fonts.num_px(round(size * UNIT_SCALE)))
         self.full = px(size)
+
+    def _set_size(self, size: int) -> None:
+        self.font.configure(size=-size)
+        self.unit_font.configure(size=-max(round(size * UNIT_SCALE), px(8)))
 
     def widths(self) -> dict[str, int]:
         """元の大きさでの各列の幅 [px]（列の比に使う）"""
-        self.font.configure(size=-self.full)
-        return {k: self.font.measure(s) for k, s in GAUGE_SAMPLES.items()}
+        self._set_size(self.full)
+        return {k: self.font.measure(num) + (px(UNIT_GAP) + self.unit_font.measure(unit) if unit else 0)
+                for k, (num, unit) in GAUGE_SAMPLES.items()}
 
     def fit(self, width: int) -> None:
         need = sum(self.widths().values())
         room = width - px(GAUGE_GAP) * (len(GAUGE_SAMPLES) - 1)
-        size = self.full if need <= room else max(int(self.full * room / need), px(12))
-        self.font.configure(size=-size)
+        self._set_size(self.full if need <= room else max(int(self.full * room / need), px(12)))
 
     @property
     def size(self) -> int:
         return -int(self.font.cget("size"))
+
+
 VALUE_KEYS = ("v", "i", "p") + tuple(key for key, _ in GAUGE_CAPTIONS)
 GAUGE_NONE = {"gv": None, "gi": None, "soc": None, "soh": None, "temp": None}
 
@@ -287,13 +297,20 @@ class CycleApp:
         bottom = tk.Frame(values, bg=bg)
         bottom.pack(fill="x", pady=(px(4), 0))
         col_w = self.value_fonts[1].widths()
+        self.unit_labels: dict[str, tk.Label] = {}
         for k, (key, caption) in enumerate(GAUGE_CAPTIONS):
             bottom.columnconfigure(k, weight=col_w[key], uniform="gauge")
             gap = (px(GAUGE_GAP) if k else 0, 0)
             tk.Label(bottom, text=caption, font=f.ui_px(12), bg=bg, fg=C["lcd-label"], anchor="e").grid(
                 row=0, column=k, sticky="ew", padx=gap)
-            lbl = tk.Label(bottom, text=DASH, font=gauge_font, bg=bg, fg=C["lcd-dim"], anchor="e")
-            lbl.grid(row=1, column=k, sticky="ew", padx=gap)
+            cell = tk.Frame(bottom, bg=bg)
+            cell.grid(row=1, column=k, sticky="ew", padx=gap)
+            if GAUGE_SAMPLES[key][1]:  # 単位（小さい文字。数字の下の線にそろえる）
+                unit = tk.Label(cell, text="", font=self.value_fonts[1].unit_font, bg=bg, fg=C["lcd-dim"])
+                unit.pack(side="right", anchor="s", padx=(px(UNIT_GAP), 0), pady=(0, px(3)))
+                self.unit_labels[key] = unit
+            lbl = tk.Label(cell, text=DASH, font=gauge_font, bg=bg, fg=C["lcd-dim"], anchor="e")
+            lbl.pack(side="right", anchor="s")
             self.value_labels[key] = lbl
         hline(lcd, C["lcd-rule"]).grid(row=3, column=0, sticky="ew")
 
@@ -641,10 +658,17 @@ class CycleApp:
                "elapsed": display.fmt_elapsed}
         for key, label in self.value_labels.items():
             value = self.values[key]
+            unit = self.unit_labels.get(key)
             if value is None:
                 label.configure(text=DASH, fg=C["lcd-dim"])
-            else:
-                label.configure(text=fmt[key](value), fg=C["lcd-white"] if key == "elapsed" else C["lcd-value"])
+                if unit is not None:
+                    unit.configure(text=GAUGE_SAMPLES[key][1], fg=C["lcd-dim"])
+                continue
+            text, color = fmt[key](value), C["lcd-white"] if key == "elapsed" else C["lcd-value"]
+            if unit is not None:  # 下段は 数字 と 単位（小さい文字）に分けて出す
+                text, _, u = text.rpartition(" ")
+                unit.configure(text=u, fg=color)
+            label.configure(text=text, fg=color)
 
     def _set_values(self, **values) -> None:
         self.values.update(values)
