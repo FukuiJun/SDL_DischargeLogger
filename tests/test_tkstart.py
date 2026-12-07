@@ -24,6 +24,8 @@ def frozen_exe(tmp_path, monkeypatch):
     monkeypatch.delenv("ProgramData", raising=False)
     monkeypatch.delenv("TCL_LIBRARY", raising=False)
     monkeypatch.delenv("TK_LIBRARY", raising=False)
+    # コピー先はテスト用の一時フォルダだけ（リポジトリの中にファイルを作らない）
+    monkeypatch.setattr(tkstart, "fallback_dirs", lambda version: [local / "SDL_Logger" / f"tcl-{version}"])
     return local
 
 
@@ -67,5 +69,7 @@ def test_other_errors_are_raised(frozen_exe):
 def test_fallback_dirs_are_ascii(monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", r"C:\Users\山田\AppData\Local")
     monkeypatch.setenv("PUBLIC", r"C:\Users\Public")
+    monkeypatch.delenv("ProgramData", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
     dirs = tkstart.fallback_dirs("1.0.0")
     assert all(tkstart.is_ascii(d) for d in dirs) and "Public" in str(dirs[0])

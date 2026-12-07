@@ -35,7 +35,9 @@ def is_ascii(path) -> bool:
 
 def fallback_dirs(version: str) -> list[Path]:
     """Tcl/Tk のライブラリをコピーする先の候補（英数字だけのパス）"""
-    roots = [os.environ.get("LOCALAPPDATA"), os.environ.get("PUBLIC"), os.environ.get("ProgramData"), r"C:\ProgramData"]
+    roots = [os.environ.get("LOCALAPPDATA"), os.environ.get("PUBLIC"), os.environ.get("ProgramData")]
+    if sys.platform == "win32":  # 環境変数が無いときの最後の候補（Windows 以外では相対パスになるので入れない）
+        roots.append(r"C:\ProgramData")
     seen, out = set(), []
     for root in roots:
         if not root:
