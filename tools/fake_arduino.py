@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.6"
+IDN = "BQCYCLER,1.7"
 
 
 class FakeArduino:
@@ -43,6 +43,11 @@ class FakeArduino:
         self.temperature_c = 25.0     # BQ27426 の温度 [℃]
         self.soh = 97                 # BQ27426 の SOH [%]（-1 はまだ求めていない）
         self.resets = 0               # BQ27426 のリセットを見た回数（READ? の RST）
+        # BQ27426 の設定（CFG?・CFG）。初期値は BQ27426 の初期値。電源の入り直しで初期値に戻ったことを itpor で表す
+        self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
+        self.sealed = True
+        self.itpor = True
+        self.config_error = ""        # "UNSEAL" などにすると CFG がその段階で失敗する
         self.silent = False
         self.commands: list[str] = []
         self._lock = threading.Lock()
@@ -113,7 +118,35 @@ class FakeArduino:
             return self.reading() if self.gauge_ok else f"ERR I2C {self.gauge_error} 0x04"
         if cmd == "I2C?":
             return "I2C 0x55" if self.gauge_ok else "I2C NONE"
+        if cmd == "CFG?":
+            if not self.gauge_ok:
+                return "ERR CFG STATUS"
+            c = self.config
+            return (f"CFG DC={c['DC']},DE={c['DE']},TV={c['TV']},TR={c['TR']},SEALED={int(self.sealed)},"
+                    f"ITPOR={int(self.itpor)}")
+        if cmd.startswith("CFG "):
+            return self._write_config(cmd[4:])
         return "ERR UNKNOWN"
+
+    def _write_config(self, args: str) -> str:
+        try:
+            dc, de, tv, tr = (int(x) for x in args.split(","))
+        except ValueError:
+            return "ERR CFG FORMAT"
+        if not (1 <= dc <= 32767 and 0 <= de <= 32767 and 2500 <= tv <= 3700 and 0 <= tr <= 2000):
+            return "ERR CFG RANGE"
+        if not self.gauge_ok:
+            return "ERR CFG STATUS"
+        if self.config_error:
+            return f"ERR CFG {self.config_error}"
+        self.config = {"DC": dc, "DE": de, "TV": tv, "TR": tr}
+        self.itpor = False  # 設定モードを抜けるソフトリセットで ITPOR は 0 になる
+        return "OK"
+
+    def power_cycle_gauge(self) -> None:
+        """BQ27426 の電源を入れ直す（設定が初期値に戻り、ITPOR が 1 になる）"""
+        self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
+        self.itpor = True
 
     # ---- サーバ ----
     def start(self) -> "FakeArduino":

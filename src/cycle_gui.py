@@ -39,6 +39,7 @@ from gui import BoxEntry, FlatButton, InputError, LcdCanvas, LoadKey, Segmented,
 from sdl_client import CONNECT_ERROR_MESSAGE, SDLClient, SDLError
 from theme import C, Fonts, px
 from capacity_window import CapacityWindow
+from gauge_config_dialog import GaugeConfigDialog
 from wiring_dialog import WiringDialog
 
 log = logging.getLogger("sdl.cycle.gui")
@@ -177,6 +178,7 @@ class CycleApp:
         self.anomaly_lock: str | None = None
         self.wiring: WiringDialog | None = None   # 開いている配線チェックの画面
         self.capacity: CapacityWindow | None = None  # 開いている容量・SOC のサブウィンドウ
+        self.gauge_cfg: GaugeConfigDialog | None = None  # 開いている BQ27426 設定の画面
 
         root.title(APP_TITLE)
         root.configure(bg=C["chassis"])
@@ -433,11 +435,14 @@ class CycleApp:
         form.pack(fill="x", pady=(px(8), 0))
         # 放電から始める（チェックなしは充電から。試験中は変えられない）
         self.discharge_first_chk = tk.Checkbutton(
-            form, text="放電から始める（チェックなしは充電から）", variable=self.discharge_first_var,
+            form, text="放電から始める", variable=self.discharge_first_var,
             bg=C["panel"], fg=C["text"], activebackground=C["panel"], activeforeground=C["text"],
             selectcolor=C["input-bg"], font=f.ui_px(13), highlightthickness=0, bd=0, anchor="w", padx=0,
             command=self._refresh)
         self.discharge_first_chk.grid(row=0, column=0, columnspan=2, sticky="w", pady=px(4))
+        # BQ27426 の設定（設計容量など）を読み書きする画面。Arduino 接続中・試験していないときだけ
+        self.gauge_cfg_btn = FlatButton(form, f, "BQ27426 設定", self.on_gauge_config, height=28, size=12, padx=10)
+        self.gauge_cfg_btn.frame.grid(row=0, column=1, sticky="e", pady=px(4))
         cell = row(form, 1, "サイクル数")
         box(cell, self.cycles_var, 52)
         tk.Label(cell, text="切替の休止", **lab).pack(side="left", padx=(px(16), px(6)))
@@ -583,6 +588,7 @@ class CycleApp:
         self.csv_btn.set_enabled(s == DONE and has_data and not self._saving)
         self.graph_btn.set_enabled(s == DONE and has_data and not self._saving)
         self.wiring_btn.set_enabled(self.ready and s in (IDLE, DONE) and not self._saving and self.wiring is None)
+        self.gauge_cfg_btn.set_enabled(self.arduino is not None and not running and self.gauge_cfg is None)
 
         # 条件チップ
         cur = try_number(self.current_var.get(), settings_mod.CURRENT_RANGE)
@@ -894,6 +900,19 @@ class CycleApp:
             self.on_start()
 
     # ================================================================== 配線チェック
+    def on_gauge_config(self) -> None:
+        """［BQ27426 設定］：設定の画面を開く。開いている間は待機中の読み出しを止める（設定の読み書きと重ねない）"""
+        if self.arduino is None or self.running or self.gauge_cfg is not None:
+            return
+        self._stop_monitor()
+        self.gauge_cfg = GaugeConfigDialog(self.root, self.fonts, self.ui_queue, self.arduino,
+                                           lambda text: self.message(text), self._on_gauge_config_closed)
+        self._refresh()
+
+    def _on_gauge_config_closed(self) -> None:
+        self.gauge_cfg = None
+        self._after_connection_change()  # 待機中の表示を再開
+
     def on_wiring_check(self) -> None:
         if self.state not in (IDLE, DONE) or not self.ready or self._saving or self.wiring is not None:
             return

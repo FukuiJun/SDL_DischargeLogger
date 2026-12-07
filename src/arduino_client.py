@@ -69,6 +69,71 @@ def parse_reading(text: str) -> GaugeReading:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 
 
+CONFIG_TIMEOUT = 10.0  # CFG（BQ27426 の設定の読み書き）の応答を待つ時間 [s]（ロック解除・設定モードで 1〜3 秒かかる）
+# 設定の値の範囲（BQ27426 Technical Reference の State サブクラス）
+DESIGN_CAPACITY_RANGE = (1, 32767)      # [mAh]
+DESIGN_ENERGY_RANGE = (0, 32767)        # [mWh]
+TERMINATE_VOLTAGE_RANGE = (2500, 3700)  # [mV]
+TAPER_RATE_RANGE = (1, 2000)            # [0.1 h]（0 だと充電の終わりを判定しない）
+CONFIG_STEPS = {  # ERR CFG <段階> の意味
+    "STATUS": "BQ27426 の状態を読めません",
+    "UNSEAL": "BQ27426 のロックを解除できません（ロック解除キーが初期値と違う可能性があります）",
+    "CFGUPDATE": "BQ27426 が設定モードに入りません",
+    "READ": "BQ27426 の設定を読めません",
+    "WRITE": "BQ27426 に設定を書けません",
+    "CHECKSUM": "BQ27426 にチェックサムを書けません",
+    "VERIFY": "書いた値を読み戻すと違っていました",
+    "SOFTRESET": "BQ27426 が設定モードから抜けません",
+    "RANGE": "値が範囲外です",
+    "FORMAT": "命令の形が正しくありません",
+}
+
+
+@dataclass(frozen=True)
+class GaugeConfig:
+    """BQ27426 の設定（State サブクラス）。CFG? の応答"""
+    design_capacity: int    # [mAh]
+    design_energy: int      # [mWh]
+    terminate_voltage: int  # [mV]
+    taper_rate: int         # [0.1 h]
+    sealed: bool            # ロック中だった
+    itpor: bool | None      # 電源の入り直しで初期値に戻っている（読めなければ None）
+
+    @property
+    def taper_current(self) -> float | None:
+        """Taper Rate から求めたテーパー電流 [mA]（= 設計容量 / (0.1 × Taper Rate)）"""
+        return self.design_capacity / (0.1 * self.taper_rate) if self.taper_rate else None
+
+
+def taper_rate_for(design_capacity: float, taper_ma: float) -> int:
+    """テーパー電流 [mA] → Taper Rate [0.1 h]（= 設計容量 / (0.1 × テーパー電流)）"""
+    return round(design_capacity / (0.1 * taper_ma))
+
+
+def _config_error(reply: str) -> ArduinoError:
+    if reply.upper() == "ERR UNKNOWN":
+        return ArduinoError("この Arduino のスケッチは BQ27426 の設定に対応していません。スケッチ 1.7 以降を書き込んでください")
+    if reply.upper().startswith("ERR CFG"):
+        step = reply[7:].strip()
+        return ArduinoError(f"{CONFIG_STEPS.get(step, 'BQ27426 の設定に失敗しました')}（{step}）")
+    return ArduinoError(f"Arduino の応答が不正です: {reply!r}")
+
+
+def parse_config(text: str) -> GaugeConfig:
+    """'CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,ITPOR=1' を GaugeConfig にする"""
+    t = text.strip()
+    if not t.upper().startswith("CFG "):
+        raise _config_error(t)
+    try:
+        d = dict(part.split("=", 1) for part in t[4:].split(","))
+        itpor = int(d.get("ITPOR", "-1"))
+        return GaugeConfig(design_capacity=int(d["DC"]), design_energy=int(d["DE"]), terminate_voltage=int(d["TV"]),
+                           taper_rate=int(d["TR"]), sealed=d.get("SEALED") == "1",
+                           itpor=None if itpor < 0 else bool(itpor))
+    except (KeyError, ValueError) as e:
+        raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
+
+
 def list_ports() -> list[str]:
     """PC の COM ポート（Arduino を探す画面の選択肢）"""
     try:
@@ -132,8 +197,8 @@ class ArduinoClient:
             except Exception:  # noqa: BLE001
                 pass
 
-    def query(self, command: str) -> str:
-        """1 行送って 1 行受け取る"""
+    def query(self, command: str, timeout: float | None = None) -> str:
+        """1 行送って 1 行受け取る。timeout: 応答を待つ時間 [s]（省略時は接続のときの値）"""
         import serial
 
         with self._lock:
@@ -142,7 +207,14 @@ class ArduinoClient:
                 raise ArduinoConnectionError("Arduino に接続していません")
             try:
                 ser.write((command + "\n").encode("ascii"))
-                line = ser.readline()
+                if timeout is None:
+                    line = ser.readline()
+                else:
+                    ser.timeout = timeout
+                    try:
+                        line = ser.readline()
+                    finally:
+                        ser.timeout = self.timeout
             except (serial.SerialException, OSError) as e:
                 self.close()
                 raise ArduinoConnectionError(f"Arduino との通信が途切れました（{command}）: {e}") from e
@@ -167,6 +239,27 @@ class ArduinoClient:
 
     def read_gauge(self) -> GaugeReading:
         return parse_reading(self.query("READ?"))
+
+    def read_config(self) -> GaugeConfig:
+        """BQ27426 の設定（設計容量など）を読む（スケッチ 1.7 以降）"""
+        return parse_config(self.query("CFG?", timeout=CONFIG_TIMEOUT))
+
+    def write_config(self, design_capacity: int, design_energy: int, terminate_voltage: int,
+                     taper_rate: int) -> GaugeConfig:
+        """BQ27426 に設定を書き、読み戻した設定を返す（スケッチ 1.7 以降）"""
+        for value, (lo, hi), name in ((design_capacity, DESIGN_CAPACITY_RANGE, "設計容量"),
+                                      (design_energy, DESIGN_ENERGY_RANGE, "設計エネルギー"),
+                                      (terminate_voltage, TERMINATE_VOLTAGE_RANGE, "終止電圧"),
+                                      (taper_rate, TAPER_RATE_RANGE, "Taper Rate")):
+            if not lo <= value <= hi:
+                raise ArduinoError(f"{name}が範囲外です（{value}、{lo}〜{hi}）")
+        reply = self.query(f"CFG {design_capacity},{design_energy},{terminate_voltage},{taper_rate}",
+                           timeout=CONFIG_TIMEOUT)
+        if reply != "OK":
+            raise _config_error(reply)
+        log.info("BQ27426 の設定を書きました: 設計容量 %d mAh・設計エネルギー %d mWh・終止電圧 %d mV・Taper Rate %d",
+                 design_capacity, design_energy, terminate_voltage, taper_rate)
+        return self.read_config()
 
     def charge_off_safely(self) -> bool:
         """給電を止める（止められなかったら False。ログに残す）"""

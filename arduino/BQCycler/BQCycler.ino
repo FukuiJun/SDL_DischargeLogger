@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.6
+//   *IDN?    → BQCYCLER,1.7
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -20,6 +20,9 @@
 //              読めないときは ERR I2C <理由> <コマンド>（理由: NACK_ADDR = アドレスに応答なし、NACK_DATA、
 //              BUS = バスエラー、TIMEOUT、SHORT = 2 バイト読めない、E<番号> = その他）例: ERR I2C NACK_ADDR 0x04
 //   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
+//   CFG?     → CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,ITPOR=1   BQ27426 の設定（設計容量 mAh・設計エネルギー mWh・
+//              終止電圧 mV・Taper Rate 0.1h）と、ロック中か・電源の入り直しで初期値に戻っているか（ITPOR）
+//   CFG <DC>,<DE>,<TV>,<TR> → OK / ERR CFG <段階>   BQ27426 に設定を書く（1〜3 秒かかる）
 //   STAT?    → RETRY=<回数>,RST=<回数>,POR=<結果>   読み直した回数・BQ27426 のリセットを見た回数（起動してから）・
 //              ITPOR を最後に消そうとした結果（OK / ERR_… / -）
 //   READ? の末尾に ,RST=<回数>,FLG=<Flags の 16 進>（BQ27426 のリセットの確認用。下の「リセットの検出」）
@@ -198,6 +201,32 @@ bool writeWordOnce(uint8_t cmd, uint16_t value) {
   return true;
 }
 
+// 1 バイトを読む・書く（BQ27426 の設定のブロック用）
+bool readByteOnce(uint8_t cmd, uint8_t &value) {
+  i2cErrorCmd = cmd;
+  if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
+  if (i2cWrite(BQ27426_ADDR << 1) != 0) return fail("NACK_ADDR");
+  if (i2cWrite(cmd) != 0) return fail("NACK_DATA");
+  i2cStop();
+  delayMicroseconds(100);
+  if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
+  if (i2cWrite((BQ27426_ADDR << 1) | 1) != 0) return fail("NACK_ADDR");
+  if (!i2cRead(value, false)) return fail("TIMEOUT");
+  i2cStop();
+  delayMicroseconds(100);
+  return true;
+}
+
+bool writeByteOnce(uint8_t cmd, uint8_t value) {
+  i2cErrorCmd = cmd;
+  if (!i2cStart()) { i2cRecover(); i2cError = "BUS"; return false; }
+  if (i2cWrite(BQ27426_ADDR << 1) != 0) return fail("NACK_ADDR");
+  if (i2cWrite(cmd) != 0 || i2cWrite(value) != 0) return fail("NACK_DATA");
+  i2cStop();
+  delayMicroseconds(100);
+  return true;
+}
+
 #else
 // ---- Wire（Arduino の I2C 機能）----
 void gaugeBegin() {
@@ -251,6 +280,30 @@ bool writeWordOnce(uint8_t cmd, uint16_t value) {
   if (err != 0) { i2cError = err == 2 ? "NACK_ADDR" : "NACK_DATA"; return false; }
   return true;
 }
+
+bool readByteOnce(uint8_t cmd, uint8_t &value) {
+  i2cErrorCmd = cmd;
+  GAUGE_WIRE.beginTransmission(BQ27426_ADDR);
+  GAUGE_WIRE.write(cmd);
+  uint8_t err = GAUGE_WIRE.endTransmission();
+  delayMicroseconds(100);
+  if (err != 0) { i2cError = err == 2 ? "NACK_ADDR" : "NACK_DATA"; return false; }
+  if (GAUGE_WIRE.requestFrom(BQ27426_ADDR, (uint8_t)1) != 1) { i2cError = "SHORT"; return false; }
+  value = GAUGE_WIRE.read();
+  delayMicroseconds(100);
+  return true;
+}
+
+bool writeByteOnce(uint8_t cmd, uint8_t value) {
+  i2cErrorCmd = cmd;
+  GAUGE_WIRE.beginTransmission(BQ27426_ADDR);
+  GAUGE_WIRE.write(cmd);
+  GAUGE_WIRE.write(value);
+  uint8_t err = GAUGE_WIRE.endTransmission();
+  delayMicroseconds(100);
+  if (err != 0) { i2cError = err == 2 ? "NACK_ADDR" : "NACK_DATA"; return false; }
+  return true;
+}
 #endif
 
 // 読めなかったら少し待って読み直す（BQ27426 は内部の処理中に返事をしないことがある。雑音で 1 回失敗することもある）
@@ -281,6 +334,34 @@ bool writeWord(uint8_t cmd, uint16_t value) {
       delay(5);
     }
     if (writeWordOnce(cmd, value)) return true;
+  }
+  return false;
+}
+
+bool readByte(uint8_t cmd, uint8_t &value) {
+  for (int k = 0; k < READ_TRIES; k++) {
+    if (k > 0) {
+      retryCount++;
+#if GAUGE_SOFT_I2C
+      i2cRecover();
+#endif
+      delay(5);
+    }
+    if (readByteOnce(cmd, value)) return true;
+  }
+  return false;
+}
+
+bool writeByte(uint8_t cmd, uint8_t value) {
+  for (int k = 0; k < READ_TRIES; k++) {
+    if (k > 0) {
+      retryCount++;
+#if GAUGE_SOFT_I2C
+      i2cRecover();
+#endif
+      delay(5);
+    }
+    if (writeByteOnce(cmd, value)) return true;
   }
   return false;
 }
@@ -334,6 +415,134 @@ bool clearItpor() {
   if (ok && readWord(CMD_FLAGS, f) && (f & FLAG_ITPOR)) { porState = "ERR_STILL_SET"; ok = false; }
   if (ok) porState = "OK";
   return ok;
+}
+
+// ---- BQ27426 の設定（State サブクラス 82：設計容量・設計エネルギー・終止電圧・Taper Rate）----
+// BQ27426 Technical Reference（SLUUBB0）の State サブクラス。値はビッグエンディアン。
+// 設定は BQ27426 の RAM にあり、電源が切れる（電池を外す）と初期値に戻る（そのとき ITPOR が 1 になる）。
+const uint8_t CMD_BLOCK_CTRL = 0x61;   // BlockDataControl
+const uint8_t CMD_BLOCK_CLASS = 0x3E;  // DataBlockClass
+const uint8_t CMD_BLOCK = 0x3F;        // DataBlock
+const uint8_t CMD_BLOCK_DATA = 0x40;   // BlockData（0x40〜0x5F の 32 バイト）
+const uint8_t CMD_BLOCK_SUM = 0x60;    // BlockDataCheckSum
+const uint8_t SUBCLASS_STATE = 82;
+const uint8_t OFF_DC = 6;    // Design Capacity [mAh]
+const uint8_t OFF_DE = 8;    // Design Energy [mWh]
+const uint8_t OFF_TV = 10;   // Terminate Voltage [mV]
+const uint8_t OFF_TR = 21;   // Taper Rate [0.1 h]
+
+bool readStatus(bool &sealed) {
+  uint16_t s;
+  if (!writeWord(CMD_CONTROL, CTRL_STATUS) || !readWord(CMD_CONTROL, s)) return false;
+  sealed = (s & STATUS_SS) != 0;
+  return true;
+}
+
+// ロック中ならロックを解く。戻り値: エラーの段階（成功なら nullptr）。wasSealed に元の状態
+const char *unsealIfNeeded(bool &wasSealed) {
+  if (!readStatus(wasSealed)) return "STATUS";
+  if (!wasSealed) return nullptr;
+  bool still;
+  if (!writeWord(CMD_CONTROL, UNSEAL_KEY) || !writeWord(CMD_CONTROL, UNSEAL_KEY) || !readStatus(still) || still) {
+    return "UNSEAL";
+  }
+  return nullptr;
+}
+
+bool readStateBlock(uint8_t *buf) {
+  if (!writeByte(CMD_BLOCK_CTRL, 0x00) || !writeByte(CMD_BLOCK_CLASS, SUBCLASS_STATE) || !writeByte(CMD_BLOCK, 0x00)) {
+    return false;
+  }
+  delay(5);
+  for (uint8_t i = 0; i < 32; i++) {
+    if (!readByte(CMD_BLOCK_DATA + i, buf[i])) return false;
+  }
+  return true;
+}
+
+uint16_t be16(const uint8_t *buf, uint8_t off) { return ((uint16_t)buf[off] << 8) | buf[off + 1]; }
+
+void put16(uint8_t *buf, uint8_t off, uint16_t v) {
+  buf[off] = v >> 8;
+  buf[off + 1] = v & 0xFF;
+}
+
+// CFG? → CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,ITPOR=1
+void replyConfig() {
+  bool sealed = false;
+  const char *err = unsealIfNeeded(sealed);
+  uint8_t buf[32];
+  if (!err && !readStateBlock(buf)) err = "READ";
+  uint16_t flags = 0;
+  bool haveFlags = readWord(CMD_FLAGS, flags);
+  if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
+  if (err) {
+    Serial.print("ERR CFG ");
+    Serial.println(err);
+    return;
+  }
+  Serial.print("CFG DC="); Serial.print(be16(buf, OFF_DC));
+  Serial.print(",DE="); Serial.print(be16(buf, OFF_DE));
+  Serial.print(",TV="); Serial.print(be16(buf, OFF_TV));
+  Serial.print(",TR="); Serial.print(be16(buf, OFF_TR));
+  Serial.print(",SEALED="); Serial.print(sealed ? 1 : 0);
+  Serial.print(",ITPOR=");
+  if (haveFlags) Serial.println((flags & FLAG_ITPOR) ? 1 : 0); else Serial.println(-1);
+}
+
+// CFG <DC>,<DE>,<TV>,<TR> → OK / ERR CFG <段階>
+// 手順: ロック解除 → 設定モード（SET_CFGUPDATE）→ ブロックを読む → 変える値を書く → チェックサム → 読み戻して確かめる
+//       → ソフトリセットで設定モードを抜ける（失敗しても必ず送る）→ 元がロック中ならロックし直す
+void writeConfig(const String &args) {
+  long dc, de, tv, tr;
+  if (sscanf(args.c_str(), "%ld,%ld,%ld,%ld", &dc, &de, &tv, &tr) != 4) { Serial.println("ERR CFG FORMAT"); return; }
+  if (dc < 1 || dc > 32767 || de < 0 || de > 32767 || tv < 2500 || tv > 3700 || tr < 0 || tr > 2000) {
+    Serial.println("ERR CFG RANGE");
+    return;
+  }
+  bool sealed = false;
+  const char *err = unsealIfNeeded(sealed);
+  if (err) {
+    if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
+    Serial.print("ERR CFG "); Serial.println(err);
+    return;
+  }
+  if (!writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) || !waitFlag(FLAG_CFGUPMODE, true, 1500)) err = "CFGUPDATE";
+  uint8_t buf[32];
+  if (!err && !readStateBlock(buf)) err = "READ";
+  if (!err) {
+    put16(buf, OFF_DC, dc);
+    put16(buf, OFF_DE, de);
+    put16(buf, OFF_TV, tv);
+    put16(buf, OFF_TR, tr);
+    const uint8_t offs[] = {OFF_DC, OFF_DE, OFF_TV, OFF_TR};
+    for (uint8_t k = 0; k < 4 && !err; k++) {
+      if (!writeByte(CMD_BLOCK_DATA + offs[k], buf[offs[k]]) || !writeByte(CMD_BLOCK_DATA + offs[k] + 1, buf[offs[k] + 1])) {
+        err = "WRITE";
+      }
+    }
+    if (!err) {
+      uint8_t sum = 0;
+      for (uint8_t i = 0; i < 32; i++) sum += buf[i];
+      if (!writeByte(CMD_BLOCK_SUM, 255 - sum)) err = "CHECKSUM";
+      delay(10);
+    }
+    uint8_t back[32];
+    if (!err && (!readStateBlock(back) || be16(back, OFF_DC) != dc || be16(back, OFF_DE) != de ||
+                 be16(back, OFF_TV) != tv || be16(back, OFF_TR) != tr)) {
+      err = "VERIFY";
+    }
+  }
+  // 設定モードのままにしない
+  if (!writeWord(CMD_CONTROL, CTRL_SOFT_RESET) || !waitFlag(FLAG_CFGUPMODE, false, 1500)) {
+    if (!err) err = "SOFTRESET";
+  }
+  if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
+  if (err) {
+    Serial.print("ERR CFG "); Serial.println(err);
+  } else {
+    Serial.println("OK");
+  }
 }
 
 bool needClear = false;  // ITPOR を消す（READ? の応答を返したあとで行う。PC を待たせないため）
@@ -404,7 +613,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.6");
+    Serial.println("BQCYCLER,1.7");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
@@ -417,6 +626,10 @@ void handle(String cmd) {
     replyReading();
   } else if (cmd == "I2C?") {
     replyScan();
+  } else if (cmd == "CFG?") {
+    replyConfig();
+  } else if (cmd.startsWith("CFG ")) {
+    writeConfig(cmd.substring(4));
   } else if (cmd == "STAT?") {
     Serial.print("RETRY="); Serial.print(retryCount);
     Serial.print(",RST="); Serial.print(resetCount);
