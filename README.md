@@ -26,6 +26,7 @@ Arduino で充電を切り替える充放電サイクル試験のアプリです
   展開していたため遅くなっていました）。
 - 設定ファイル `sdl_logger_settings.json` とログ `sdl_logger.log` は **exe と同じフォルダ** に作られます。
   書き込みできるフォルダ（`C:\Program Files` 以外）に置いてください。
+- フォルダの名前に「ソ」「表」「能」「十」「予」などの文字（Shift_JIS で 2 バイト目が「\」になる文字）が入っていると、そのままでは画面の部品（Tcl/Tk）を初期化できません。v1.5.1 からは、そのとき同梱の Tcl/Tk を英数字のパスのフォルダ（`%LOCALAPPDATA%\SDL_Logger\tcl-<版>`）にコピーして起動します。それでも起動できないときは、英数字だけの名前のフォルダに移してください。
   v1.0.8 以前から移るときは、前の exe の隣の `sdl_logger_settings.json` を新しいフォルダにコピーすると設定を引き継げます。
 - GitHub のリポジトリ画面右側の **Releases** から最新版を開き、`SDL_DischargeLogger-vX.Y.Z.zip` をダウンロードします
   （展開すると `SDL_DischargeLogger` フォルダ。中に exe・`_internal`・README。同じ場所の「Source code」はソースコードで、exe は入っていません）。

@@ -37,12 +37,14 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
 
-    import tkinter as tk
     from tkinter import messagebox
 
     import cycle_gui
+    import tkstart
 
-    root = tk.Tk()
+    root = tkstart.create_root(cycle_gui.APP_TITLE, discharge_main.VERSION)
+    if root is None:  # フォルダ名の文字などで Tcl を初期化できない（知らせてある）
+        return 1
     try:
         cycle_gui.CycleApp(root)
         root.mainloop()

@@ -190,6 +190,34 @@ jobs:
           path: shots/
           if-no-files-found: ignore
 
+      # 「ソ」などを含む名前のフォルダ（Shift_JIS の 2 バイト目が「\」）に置いても起動できることを確かめる。
+      # Tcl が同梱のライブラリを見つけられないときは、英数字のパスへコピーして起動する（src/tkstart.py）
+      - name: Smoke test in a folder with Japanese name
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "自作ソフト"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          foreach ($app in @("SDL_DischargeLogger", "SDL_CycleLogger")) {
+            $dir = Join-Path $root $app
+            Copy-Item "dist\$app" $dir -Recurse
+            $ready = Join-Path $env:RUNNER_TEMP "ready-jp-$app.txt"
+            $env:SDL_LOGGER_READY_FILE = $ready
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process -FilePath (Join-Path $dir "$app.exe") -PassThru
+            while (-not (Test-Path $ready)) {
+              if ($p.HasExited) {
+                Get-ChildItem $dir -Filter *.log | ForEach-Object { Get-Content $_.FullName -Encoding utf8 }
+                throw "$app.exe が「自作ソフト」フォルダで起動できません（終了コード $($p.ExitCode)）"
+              }
+              if ($sw.Elapsed.TotalSeconds -gt 90) { throw "90 秒たっても $app のウィンドウが表示されません（自作ソフト）" }
+              Start-Sleep -Milliseconds 50
+            }
+            Write-Host ("$app（自作ソフト）の起動時間: {0:N2}秒" -f $sw.Elapsed.TotalSeconds)
+            Get-ChildItem $dir -Filter *.log | ForEach-Object { Get-Content $_.FullName -Encoding utf8 | Select-String "Tcl" }
+            taskkill /PID $p.Id /T /F | Out-Null
+            Start-Sleep -Seconds 1
+          }
+
       - name: Collect files
         shell: pwsh
         run: |

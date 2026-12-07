@@ -70,12 +70,14 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
 
-    import tkinter as tk
     from tkinter import messagebox
 
     import gui
+    import tkstart
 
-    root = tk.Tk()
+    root = tkstart.create_root(gui.APP_TITLE, VERSION)
+    if root is None:  # フォルダ名の文字などで Tcl を初期化できない（知らせてある）
+        return 1
     try:
         gui.App(root)
         root.mainloop()
