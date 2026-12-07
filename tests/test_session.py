@@ -111,14 +111,15 @@ def test_auto_stop_at_cutoff(fake, tmp_path):
 
 def test_noise_does_not_stop(fake, tmp_path):
     """終止電圧以下が 2 回続いただけでは止まらない（連続 3 回で停止）"""
-    s = make_session(fake, tmp_path, cond=Conditions(None, None, "", 1.0, 3.0, 0.1))
+    # 取得周期 0.2 秒で 0.25 秒だけ下げる（多くても 2 回しか測らない。Windows の時計の粗さ 15ms を見込んでも余裕がある）
+    s = make_session(fake, tmp_path, cond=Conditions(None, None, "", 1.0, 3.0, 0.2))
     s.start()
     try:
         for _ in range(3):
             fake.voltage_override = 2.9
-            time.sleep(0.15)
-            fake.voltage_override = 3.5
             time.sleep(0.25)
+            fake.voltage_override = 3.5
+            time.sleep(0.45)
         assert s.running
     finally:
         s.request_stop(save=False)
