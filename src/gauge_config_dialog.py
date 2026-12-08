@@ -14,7 +14,7 @@ from tkinter import messagebox
 
 import arduino_client as ac
 from display import DASH
-from gui import BoxEntry, FlatButton
+from gui import BoxEntry, FlatButton, Segmented
 from theme import C, Fonts, px
 
 log = logging.getLogger("sdl.gaugecfg")
@@ -23,6 +23,16 @@ TITLE = "BQ27426 設定"
 # 項目: (キー, 名前, 単位, 入力の桁)
 FIELDS = (("dc", "設計容量", "mAh", 0), ("de", "設計エネルギー", "mWh", 0), ("tv", "終止電圧", "V", 3),
           ("taper", "テーパー電流", "mA", 0))
+
+
+# ケミストリプロファイルの選択肢（表示, Chem ID）
+CHEM_OPTIONS = [("4.2 V", "1202"), ("4.35 V", "3230"), ("4.4 V", "3142")]
+
+
+def chem_text(chem: str | None) -> str:
+    if chem is None:
+        return "-（スケッチ 1.8 以降）"
+    return f"{chem}（{ac.CHEM_PROFILES.get(chem, '?').replace('（初期値）', '')}）"
 
 
 class InputError(Exception):
@@ -90,6 +100,7 @@ class GaugeConfigDialog:
         tk.Label(table, text="今の設定", anchor="e", **head).grid(row=0, column=1, sticky="e", padx=px(12))
         tk.Label(table, text="書き込む値", anchor="w", **head).grid(row=0, column=2, sticky="w", padx=px(12))
         table.columnconfigure(1, minsize=px(150))
+        table.columnconfigure(2, minsize=px(210))  # ケミストリの 3 つのボタンが収まる幅
         self.current: dict[str, tk.Label] = {}
         self.vars: dict[str, tk.StringVar] = {}
         self.boxes: list[BoxEntry] = []
@@ -109,6 +120,17 @@ class GaugeConfigDialog:
                                                                                              padx=(px(6), 0))
             self.vars[key] = var
             self.boxes.append(box)
+        # ケミストリプロファイル（BQ27426 に組み込みの 3 つ。電池の最大充電電圧で選ぶ）
+        r = len(FIELDS) + 1
+        tk.Frame(table, height=1, bg="#e3e6e9").grid(row=2 * r - 1, column=0, columnspan=4, sticky="ew")
+        tk.Label(table, text="ケミストリ", font=f.ui_px(14, True), bg="#ffffff", fg=C["text"], anchor="w").grid(
+            row=2 * r, column=0, sticky="w", padx=px(12), pady=px(6))
+        self.chem_current = tk.Label(table, text=DASH, font=f.num_px(14), bg="#ffffff", fg=C["text-sub"], anchor="e")
+        self.chem_current.grid(row=2 * r, column=1, sticky="e", padx=px(12))
+        self.chem_var = tk.StringVar(value="")
+        self.chem_segment = Segmented(table, fonts, self.chem_var, CHEM_OPTIONS)
+        self.chem_segment.frame.configure(bg="#ffffff")
+        self.chem_segment.frame.grid(row=2 * r, column=2, columnspan=2, sticky="ew", padx=(px(12), px(12)), pady=px(6))
         self.state_label = tk.Label(body, text="", font=f.ui_px(12), bg=bg, fg=C["text-sub"], anchor="w",
                                     justify="left")
         self.state_label.pack(fill="x", pady=(px(8), 0))
@@ -140,6 +162,8 @@ class GaugeConfigDialog:
             b.set_enabled(not busy)
         for box in self.boxes:
             box.set_state("disabled" if busy else "normal")
+        chem_ok = self.config is not None and self.config.chem is not None
+        self.chem_segment.set_enabled(not busy and chem_ok)
         if text:
             self.summary.configure(text=text, fg=C["accent-blue"] if busy else C["text-sub"])
 
@@ -151,12 +175,18 @@ class GaugeConfigDialog:
                  "taper": (f"{taper:.0f} mA" if taper else "- mA") + f"（Rate {cfg.taper_rate}）"}
         for key, label in self.current.items():
             label.configure(text=shown[key], fg=C["text"])
+        self.chem_current.configure(text=chem_text(cfg.chem), fg=C["text"] if cfg.chem else C["text-disabled"])
+        self.chem_segment.set_enabled(cfg.chem is not None)
+        if fill_inputs and cfg.chem:
+            self.chem_var.set(cfg.chem)
         if fill_inputs:
             self.vars["dc"].set(str(cfg.design_capacity))
             self.vars["de"].set(str(cfg.design_energy))
             self.vars["tv"].set(f"{cfg.terminate_voltage / 1000:.3f}")
             self.vars["taper"].set(f"{taper:.0f}" if taper else "")
         lines = [f"ロック: {'ロック中（読み書きのときだけ解除して戻します）' if cfg.sealed else '解除されています'}"]
+        if cfg.chem == "3230":
+            lines.append("ケミストリは初期値（4.35 V 用）です。電池の最大充電電圧が 4.2 V 以下なら 4.2 V を選んでください")
         if cfg.itpor:
             lines.append("⚠ BQ27426 は電源の入り直しで初期値に戻っています（書き込むと ITPOR が消えます）")
         self.state_label.configure(text="\n".join(lines), fg=C["message-warn"] if cfg.itpor else C["text-sub"])
@@ -210,8 +240,12 @@ class GaugeConfigDialog:
         except InputError as e:
             self.summary.configure(text=str(e), fg=C["danger"])
             return
+        chem = self.chem_var.get() if self.config is not None and self.config.chem is not None else None
+        if chem is not None and chem not in ac.CHEM_PROFILES:
+            chem = None
+        chem_line = f" / ケミストリ {chem_text(chem)}" if chem else ""
         text = (f"BQ27426 の設定を書き換えます。\n\n設計容量 {dc} mAh / 設計エネルギー {de} mWh / "
-                f"終止電圧 {tv / 1000:.3f} V / Taper Rate {rate}\n\n"
+                f"終止電圧 {tv / 1000:.3f} V / Taper Rate {rate}{chem_line}\n\n"
                 "書き込むと BQ27426 は計算をやり直します。書き込みますか？")
         if not messagebox.askyesno(TITLE, text, parent=self.win):
             return
@@ -222,13 +256,15 @@ class GaugeConfigDialog:
                 return
             self._set_busy(False)
             self._show_config(cfg, fill_inputs=False)
-            ok = (cfg.design_capacity, cfg.design_energy, cfg.terminate_voltage, cfg.taper_rate) == (dc, de, tv, rate)
+            ok = ((cfg.design_capacity, cfg.design_energy, cfg.terminate_voltage, cfg.taper_rate) == (dc, de, tv, rate)
+                  and (chem is None or cfg.chem == chem))
             msg = "書き込みました（読み戻して確かめました）" if ok else "書き込みましたが、読み戻した値が違います"
             self.summary.configure(text=msg, fg="#2e7d32" if ok else C["danger"])
             self.on_written(f"BQ27426 の設定を書きました（設計容量 {dc} mAh・設計エネルギー {de} mWh・"
-                            f"終止電圧 {tv / 1000:.3f} V・Taper Rate {rate}）" if ok else msg)
+                            f"終止電圧 {tv / 1000:.3f} V・Taper Rate {rate}{'・ケミストリ ' + chem if chem else ''}）"
+                            if ok else msg)
 
-        self._run(lambda: self.client.write_config(dc, de, tv, rate), done)
+        self._run(lambda: self.client.write_config(dc, de, tv, rate, chem), done)
 
     def on_close(self) -> None:
         if self.busy:  # 書き込みの途中で閉じない（設定モードのままにしないため、終わるのを待つ）

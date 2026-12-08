@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.7"
+IDN = "BQCYCLER,1.8"
 
 
 class FakeArduino:
@@ -47,6 +47,7 @@ class FakeArduino:
         self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
         self.sealed = True
         self.itpor = True
+        self.chem = "3230"            # ケミストリプロファイルの Chem ID（初期値 4.35 V 用）
         self.config_error = ""        # "UNSEAL" などにすると CFG がその段階で失敗する
         self.silent = False
         self.commands: list[str] = []
@@ -123,22 +124,28 @@ class FakeArduino:
                 return "ERR CFG STATUS"
             c = self.config
             return (f"CFG DC={c['DC']},DE={c['DE']},TV={c['TV']},TR={c['TR']},SEALED={int(self.sealed)},"
-                    f"ITPOR={int(self.itpor)}")
+                    f"CHEM={self.chem},ITPOR={int(self.itpor)}")
         if cmd.startswith("CFG "):
             return self._write_config(cmd[4:])
         return "ERR UNKNOWN"
 
     def _write_config(self, args: str) -> str:
+        parts = args.split(",")
+        chem = parts.pop() if len(parts) == 5 else None
         try:
-            dc, de, tv, tr = (int(x) for x in args.split(","))
+            dc, de, tv, tr = (int(x) for x in parts)
         except ValueError:
             return "ERR CFG FORMAT"
+        if chem is not None and chem not in ("3230", "1202", "3142"):
+            return "ERR CFG RANGE"
         if not (1 <= dc <= 32767 and 0 <= de <= 32767 and 2500 <= tv <= 3700 and 0 <= tr <= 2000):
             return "ERR CFG RANGE"
         if not self.gauge_ok:
             return "ERR CFG STATUS"
         if self.config_error:
             return f"ERR CFG {self.config_error}"
+        if chem is not None:
+            self.chem = chem
         self.config = {"DC": dc, "DE": de, "TV": tv, "TR": tr}
         self.itpor = False  # 設定モードを抜けるソフトリセットで ITPOR は 0 になる
         return "OK"
@@ -146,6 +153,7 @@ class FakeArduino:
     def power_cycle_gauge(self) -> None:
         """BQ27426 の電源を入れ直す（設定が初期値に戻り、ITPOR が 1 になる）"""
         self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
+        self.chem = "3230"
         self.itpor = True
 
     # ---- サーバ ----

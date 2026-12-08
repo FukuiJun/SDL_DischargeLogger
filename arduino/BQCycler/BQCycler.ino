@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.7
+//   *IDN?    → BQCYCLER,1.8
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -20,9 +20,10 @@
 //              読めないときは ERR I2C <理由> <コマンド>（理由: NACK_ADDR = アドレスに応答なし、NACK_DATA、
 //              BUS = バスエラー、TIMEOUT、SHORT = 2 バイト読めない、E<番号> = その他）例: ERR I2C NACK_ADDR 0x04
 //   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
-//   CFG?     → CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,ITPOR=1   BQ27426 の設定（設計容量 mAh・設計エネルギー mWh・
+//   CFG?     → CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,CHEM=3230,ITPOR=1   BQ27426 の設定（設計容量 mAh・設計エネルギー mWh・
 //              終止電圧 mV・Taper Rate 0.1h）と、ロック中か・電源の入り直しで初期値に戻っているか（ITPOR）
-//   CFG <DC>,<DE>,<TV>,<TR> → OK / ERR CFG <段階>   BQ27426 に設定を書く（1〜3 秒かかる）
+//   CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>] → OK / ERR CFG <段階>   BQ27426 に設定を書く（1〜5 秒かかる）。
+//              CHEM はケミストリプロファイルの Chem ID（3230 = 4.35 V（初期値）・1202 = 4.2 V・3142 = 4.4 V）
 //   STAT?    → RETRY=<回数>,RST=<回数>,POR=<結果>   読み直した回数・BQ27426 のリセットを見た回数（起動してから）・
 //              ITPOR を最後に消そうとした結果（OK / ERR_… / -）
 //   READ? の末尾に ,RST=<回数>,FLG=<Flags の 16 進>（BQ27426 のリセットの確認用。下の「リセットの検出」）
@@ -430,6 +431,14 @@ const uint8_t OFF_DC = 6;    // Design Capacity [mAh]
 const uint8_t OFF_DE = 8;    // Design Energy [mWh]
 const uint8_t OFF_TV = 10;   // Terminate Voltage [mV]
 const uint8_t OFF_TR = 21;   // Taper Rate [0.1 h]
+// ケミストリプロファイル（BQ27426 に組み込みの 3 つ）。Chem ID（16 進で読む）と、切り替える Control の命令
+const uint16_t CTRL_CHEM_ID = 0x0008;
+const uint16_t CHEM_IDS[] = {0x3230, 0x1202, 0x3142};      // 4.35 V（初期値）・4.2 V・4.4 V
+const uint16_t CHEM_CMDS[] = {0x0030, 0x0031, 0x0032};     // CHEM_A・CHEM_B・CHEM_C
+
+bool readChemId(uint16_t &id) {
+  return writeWord(CMD_CONTROL, CTRL_CHEM_ID) && readWord(CMD_CONTROL, id);
+}
 
 bool readStatus(bool &sealed) {
   uint16_t s;
@@ -486,16 +495,45 @@ void replyConfig() {
   Serial.print(",TV="); Serial.print(be16(buf, OFF_TV));
   Serial.print(",TR="); Serial.print(be16(buf, OFF_TR));
   Serial.print(",SEALED="); Serial.print(sealed ? 1 : 0);
+  uint16_t chem;
+  Serial.print(",CHEM=");
+  if (readChemId(chem)) Serial.print(chem, HEX); else Serial.print("NA");
   Serial.print(",ITPOR=");
   if (haveFlags) Serial.println((flags & FLAG_ITPOR) ? 1 : 0); else Serial.println(-1);
 }
 
-// CFG <DC>,<DE>,<TV>,<TR> → OK / ERR CFG <段階>
+// 設定モードに入る → fn → ソフトリセットで抜ける。戻り値: エラーの段階（成功なら nullptr）
+const char *inConfigMode(const char *(*fn)(void *), void *arg) {
+  const char *err = nullptr;
+  if (!writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) || !waitFlag(FLAG_CFGUPMODE, true, 1500)) err = "CFGUPDATE";
+  if (!err) err = fn(arg);
+  // 設定モードのままにしない
+  if (!writeWord(CMD_CONTROL, CTRL_SOFT_RESET) || !waitFlag(FLAG_CFGUPMODE, false, 1500)) {
+    if (!err) err = "SOFTRESET";
+  }
+  return err;
+}
+
+const char *sendChemCommand(void *arg) {
+  uint16_t cmd = *(uint16_t *)arg;
+  return writeWord(CMD_CONTROL, cmd) ? nullptr : "CHEM";
+}
+
+// CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>] → OK / ERR CFG <段階>
+// CHEM（3230・1202・3142）を付けると、ケミストリプロファイルが違うときは先に切り替える
+// （切り替えはソフトリセットで有効になるので、切り替え → 設定の書き込み の 2 回に分ける）
 // 手順: ロック解除 → 設定モード（SET_CFGUPDATE）→ ブロックを読む → 変える値を書く → チェックサム → 読み戻して確かめる
 //       → ソフトリセットで設定モードを抜ける（失敗しても必ず送る）→ 元がロック中ならロックし直す
 void writeConfig(const String &args) {
   long dc, de, tv, tr;
-  if (sscanf(args.c_str(), "%ld,%ld,%ld,%ld", &dc, &de, &tv, &tr) != 4) { Serial.println("ERR CFG FORMAT"); return; }
+  unsigned int chemWant = 0;
+  int n = sscanf(args.c_str(), "%ld,%ld,%ld,%ld,%x", &dc, &de, &tv, &tr, &chemWant);
+  if (n != 4 && n != 5) { Serial.println("ERR CFG FORMAT"); return; }
+  int chemIndex = -1;
+  if (n == 5) {
+    for (int k = 0; k < 3; k++) if (CHEM_IDS[k] == chemWant) chemIndex = k;
+    if (chemIndex < 0) { Serial.println("ERR CFG RANGE"); return; }
+  }
   if (dc < 1 || dc > 32767 || de < 0 || de > 32767 || tv < 2500 || tv > 3700 || tr < 0 || tr > 2000) {
     Serial.println("ERR CFG RANGE");
     return;
@@ -507,7 +545,14 @@ void writeConfig(const String &args) {
     Serial.print("ERR CFG "); Serial.println(err);
     return;
   }
-  if (!writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) || !waitFlag(FLAG_CFGUPMODE, true, 1500)) err = "CFGUPDATE";
+  // ケミストリプロファイルの切り替え（違うときだけ）
+  uint16_t chemNow = 0;
+  if (chemIndex >= 0 && (!readChemId(chemNow) || chemNow != CHEM_IDS[chemIndex])) {
+    uint16_t cmd = CHEM_CMDS[chemIndex];
+    err = inConfigMode(sendChemCommand, &cmd);
+    if (!err && (!readChemId(chemNow) || chemNow != CHEM_IDS[chemIndex])) err = "CHEM";
+  }
+  if (!err && (!writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) || !waitFlag(FLAG_CFGUPMODE, true, 1500))) err = "CFGUPDATE";
   uint8_t buf[32];
   if (!err && !readStateBlock(buf)) err = "READ";
   if (!err) {
@@ -613,7 +658,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.7");
+    Serial.println("BQCYCLER,1.8");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
