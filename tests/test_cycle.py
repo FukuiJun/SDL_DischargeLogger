@@ -452,6 +452,12 @@ def test_cycle_gui_input_checks(cycle_app):
     app.rest_var.set("5")
     c = app.read_conditions()
     assert (c.start_with, c.rest_s, c.ends_with_final_charge) == ("放電", 5.0, False)
+    app.rest_var.set("18000")  # 5 時間まで
+    assert app.read_conditions().rest_s == 18000
+    app.rest_var.set("18001")
+    with pytest.raises(cycle_gui.InputError, match="0〜18000 秒.*最大 5 時間"):
+        app.read_conditions()
+    app.rest_var.set("5")
     app._refresh()
     assert str(app.final_charge_chk["state"]) == "disabled"  # 放電から始めると、最後の充電は使わない
 

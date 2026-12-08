@@ -870,7 +870,10 @@ class CycleApp:
         cutoff = parse_number(self.cutoff_var.get(), "終止電圧", *settings_mod.CUTOFF_RANGE, "V", 3)
         done_ma = parse_number(self.done_ma_var.get(), "充電完了の電流", *cycle_settings.CHARGE_DONE_MA_RANGE, "mA", 0)
         max_h = parse_number(self.max_h_var.get(), "充電上限", *cycle_settings.CHARGE_MAX_H_RANGE, "時間", 1)
-        rest = parse_number(self.rest_var.get(), "切替の休止", *cycle_settings.REST_RANGE, "秒", 0)
+        try:
+            rest = parse_number(self.rest_var.get(), "切替の休止", *cycle_settings.REST_RANGE, "秒", 0)
+        except InputError as e:
+            raise InputError(f"{e}（最大 5 時間）") from None
         start_with = START_DISCHARGE if self.discharge_first_var.get() else START_CHARGE
         max_v = parse_number(self.max_v_var.get(), "異常検知の電圧の上限", *cycle_settings.MAX_VOLTAGE_RANGE, "V", 2)
         max_t = parse_number(self.max_t_var.get(), "異常検知の温度の上限", *cycle_settings.MAX_TEMP_RANGE, "℃", 0)
