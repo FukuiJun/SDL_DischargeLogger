@@ -110,7 +110,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     rows = read_csv(r.csv_path)
     d = {row[0]: row[1:] for row in rows if row}
     assert d["終了理由"] == ["完了"] and d["サイクル数"] == ["2"] and d["最後に充電"] == ["する"]
-    assert d["Arduino"] == ["BQCYCLER,1.8"] and d["備考"] == ["メモ"]
+    assert d["Arduino"] == ["BQCYCLER,1.9"] and d["備考"] == ["メモ"]
     assert "メーカー" not in d and "満充電電圧[V]" not in d  # SDL_CycleLogger では選ばない
     i = rows.index(["サイクル結果"])
     assert rows[i + 1][:3] == ["サイクル", "充電時間[s]", "充電完了"]

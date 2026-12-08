@@ -39,6 +39,9 @@ def test_parse_config():
     cfg = ac.parse_config("CFG DC=1100,DE=4070,TV=3400,TR=100,SEALED=1,CHEM=1202,ITPOR=0")
     assert cfg.chem == "1202" and cfg.itpor is False
     assert ac.parse_config("CFG DC=1100,DE=4070,TV=3400,TR=100,SEALED=1,CHEM=NA,ITPOR=0").chem is None
+    cfg = ac.parse_config("CFG DC=1100,DE=4070,TV=3400,TR=100,SEALED=1,TAPV=4000,VCHG=4100,CHEM=1202,ITPOR=0")
+    assert (cfg.taper_voltage, cfg.charge_term_voltage) == (4000, 4100)
+    assert cfg.taper_voltage is not None and ac.parse_config("CFG DC=1,DE=1,TV=3200,TR=1,SEALED=0").taper_voltage is None
 
 
 def test_read_write_roundtrip(ard, client):
@@ -52,6 +55,13 @@ def test_read_write_roundtrip(ard, client):
     assert back.chem == "1202" and back.design_capacity == 1100
     with pytest.raises(ArduinoError, match="Chem ID が正しくありません"):
         client.write_config(1100, 4070, 3400, 100, chem="9999")
+    # テーパー電圧・充電終了電圧（Chem Data）。ケミストリと一緒に渡す
+    back = client.write_config(1100, 4070, 3400, 100, "1202", 4000, 4100)
+    assert (back.taper_voltage, back.charge_term_voltage, back.chem) == (4000, 4100, "1202")
+    with pytest.raises(ArduinoError, match="ケミストリと一緒に"):
+        client.write_config(1100, 4070, 3400, 100, None, 4000, 4100)
+    with pytest.raises(ArduinoError, match="テーパー電圧が範囲外"):
+        client.write_config(1100, 4070, 3400, 100, "1202", 2000, 4100)
     ard.power_cycle_gauge()  # 電池を外すと初期値に戻る
     cfg = client.read_config()
     assert cfg.design_capacity == 1340 and cfg.itpor
@@ -116,6 +126,9 @@ def test_cycle_gui_gauge_config_dialog(ard, monkeypatch):
         assert "初期値に戻っています" in d.state_label["text"] and "4.35 V 用" in d.state_label["text"]
         assert d.chem_var.get() == "3230" and d.chem_current["text"].startswith("3230")
         d.chem_var.set("1202")  # 4.2 V
+        assert d.vars["tapv"].get() == "4.100" and d.vars["vchg"].get() == "4.190"
+        d.vars["tapv"].set("4.000")
+        d.vars["vchg"].set("4.100")
         d.vars["dc"].set("1300")
         d.vars["de"].set("4810")
         d.vars["tv"].set("3.400")
@@ -123,6 +136,7 @@ def test_cycle_gui_gauge_config_dialog(ard, monkeypatch):
         d.write_btn.invoke()
         assert pump(lambda: not d.busy and d.config.design_capacity == 1300)
         assert ard.config == {"DC": 1300, "DE": 4810, "TV": 3400, "TR": 118} and ard.chem == "1202"
+        assert ard.chem_data == {"TAPV": 4000, "VCHG": 4100}  # ケミストリを切り替えたあとに書いている
         assert d.chem_current["text"].startswith("1202（4.2 V）")
         assert "読み戻して確かめました" in d.summary["text"]
         assert "BQ27426 の設定を書きました" in app.message_var.get()

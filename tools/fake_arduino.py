@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.8"
+IDN = "BQCYCLER,1.9"
 
 
 class FakeArduino:
@@ -48,6 +48,7 @@ class FakeArduino:
         self.sealed = True
         self.itpor = True
         self.chem = "3230"            # ケミストリプロファイルの Chem ID（初期値 4.35 V 用）
+        self.chem_data = {"TAPV": 4100, "VCHG": 4190}  # Chem Data の Taper Voltage・V at Chg Term [mV]
         self.config_error = ""        # "UNSEAL" などにすると CFG がその段階で失敗する
         self.silent = False
         self.commands: list[str] = []
@@ -124,13 +125,21 @@ class FakeArduino:
                 return "ERR CFG STATUS"
             c = self.config
             return (f"CFG DC={c['DC']},DE={c['DE']},TV={c['TV']},TR={c['TR']},SEALED={int(self.sealed)},"
-                    f"CHEM={self.chem},ITPOR={int(self.itpor)}")
+                    f"TAPV={self.chem_data['TAPV']},VCHG={self.chem_data['VCHG']},CHEM={self.chem},ITPOR={int(self.itpor)}")
         if cmd.startswith("CFG "):
             return self._write_config(cmd[4:])
         return "ERR UNKNOWN"
 
     def _write_config(self, args: str) -> str:
         parts = args.split(",")
+        volts = None
+        if len(parts) == 7:
+            try:
+                volts = (int(parts.pop(5)), int(parts.pop(5)))
+            except ValueError:
+                return "ERR CFG FORMAT"
+            if not (3000 <= volts[0] <= 4500 and 3500 <= volts[1] <= 4500):
+                return "ERR CFG RANGE"
         chem = parts.pop() if len(parts) == 5 else None
         try:
             dc, de, tv, tr = (int(x) for x in parts)
@@ -144,8 +153,11 @@ class FakeArduino:
             return "ERR CFG STATUS"
         if self.config_error:
             return f"ERR CFG {self.config_error}"
-        if chem is not None:
+        if chem is not None and chem != self.chem:
             self.chem = chem
+            self.chem_data = {"TAPV": 4100, "VCHG": 4190}  # ケミストリを切り替えると Chem Data は初期値に戻る
+        if volts is not None:
+            self.chem_data = {"TAPV": volts[0], "VCHG": volts[1]}
         self.config = {"DC": dc, "DE": de, "TV": tv, "TR": tr}
         self.itpor = False  # 設定モードを抜けるソフトリセットで ITPOR は 0 になる
         return "OK"
@@ -154,6 +166,7 @@ class FakeArduino:
         """BQ27426 の電源を入れ直す（設定が初期値に戻り、ITPOR が 1 になる）"""
         self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
         self.chem = "3230"
+        self.chem_data = {"TAPV": 4100, "VCHG": 4190}
         self.itpor = True
 
     # ---- サーバ ----

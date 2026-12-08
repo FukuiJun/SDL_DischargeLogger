@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.8
+//   *IDN?    → BQCYCLER,1.9
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -20,9 +20,9 @@
 //              読めないときは ERR I2C <理由> <コマンド>（理由: NACK_ADDR = アドレスに応答なし、NACK_DATA、
 //              BUS = バスエラー、TIMEOUT、SHORT = 2 バイト読めない、E<番号> = その他）例: ERR I2C NACK_ADDR 0x04
 //   I2C?     → I2C 0x55 / I2C NONE   I2C バスにいる機器のアドレス（配線の確認用。BQ27426 は 0x55）
-//   CFG?     → CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,CHEM=3230,ITPOR=1   BQ27426 の設定（設計容量 mAh・設計エネルギー mWh・
+//   CFG?     → CFG DC=1340,DE=4960,TV=3200,TR=100,SEALED=1,TAPV=4100,VCHG=4190,CHEM=3230,ITPOR=1   BQ27426 の設定（設計容量 mAh・設計エネルギー mWh・
 //              終止電圧 mV・Taper Rate 0.1h）と、ロック中か・電源の入り直しで初期値に戻っているか（ITPOR）
-//   CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>] → OK / ERR CFG <段階>   BQ27426 に設定を書く（1〜5 秒かかる）。
+//   CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>[,<TAPV>,<VCHG>]] → OK / ERR CFG <段階>   BQ27426 に設定を書く（1〜5 秒かかる）。
 //              CHEM はケミストリプロファイルの Chem ID（3230 = 4.35 V（初期値）・1202 = 4.2 V・3142 = 4.4 V）
 //   STAT?    → RETRY=<回数>,RST=<回数>,POR=<結果>   読み直した回数・BQ27426 のリセットを見た回数（起動してから）・
 //              ITPOR を最後に消そうとした結果（OK / ERR_… / -）
@@ -458,8 +458,14 @@ const char *unsealIfNeeded(bool &wasSealed) {
   return nullptr;
 }
 
-bool readStateBlock(uint8_t *buf) {
-  if (!writeByte(CMD_BLOCK_CTRL, 0x00) || !writeByte(CMD_BLOCK_CLASS, SUBCLASS_STATE) || !writeByte(CMD_BLOCK, 0x00)) {
+// Chem Data サブクラス（109）：充電の終わりの電圧（V at Chg Term）・満充電と判断する電圧の下限（Taper Voltage）[mV]
+const uint8_t SUBCLASS_CHEM_DATA = 109;
+const uint8_t OFF_VCHG = 6;   // V at Chg Term（初期値 4190）
+const uint8_t OFF_TAPV = 8;   // Taper Voltage（初期値 4100）
+
+// サブクラスのブロック 0（32 バイト）を読む
+bool readBlock(uint8_t subclass, uint8_t *buf) {
+  if (!writeByte(CMD_BLOCK_CTRL, 0x00) || !writeByte(CMD_BLOCK_CLASS, subclass) || !writeByte(CMD_BLOCK, 0x00)) {
     return false;
   }
   delay(5);
@@ -468,6 +474,8 @@ bool readStateBlock(uint8_t *buf) {
   }
   return true;
 }
+
+bool readStateBlock(uint8_t *buf) { return readBlock(SUBCLASS_STATE, buf); }
 
 uint16_t be16(const uint8_t *buf, uint8_t off) { return ((uint16_t)buf[off] << 8) | buf[off + 1]; }
 
@@ -482,6 +490,8 @@ void replyConfig() {
   const char *err = unsealIfNeeded(sealed);
   uint8_t buf[32];
   if (!err && !readStateBlock(buf)) err = "READ";
+  uint8_t chemBuf[32];
+  bool chemOk = !err && readBlock(SUBCLASS_CHEM_DATA, chemBuf);
   uint16_t flags = 0;
   bool haveFlags = readWord(CMD_FLAGS, flags);
   if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
@@ -495,6 +505,10 @@ void replyConfig() {
   Serial.print(",TV="); Serial.print(be16(buf, OFF_TV));
   Serial.print(",TR="); Serial.print(be16(buf, OFF_TR));
   Serial.print(",SEALED="); Serial.print(sealed ? 1 : 0);
+  if (chemOk) {
+    Serial.print(",TAPV="); Serial.print(be16(chemBuf, OFF_TAPV));
+    Serial.print(",VCHG="); Serial.print(be16(chemBuf, OFF_VCHG));
+  }
   uint16_t chem;
   Serial.print(",CHEM=");
   if (readChemId(chem)) Serial.print(chem, HEX); else Serial.print("NA");
@@ -519,18 +533,42 @@ const char *sendChemCommand(void *arg) {
   return writeWord(CMD_CONTROL, cmd) ? nullptr : "CHEM";
 }
 
-// CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>] → OK / ERR CFG <段階>
+// 設定モードの中で、サブクラスのブロック 0 の 2 バイトの値（ビッグエンディアン）を書き、チェックサムを書いて読み戻す
+const char *writeBlockValues(uint8_t subclass, const uint8_t *offs, const uint16_t *vals, uint8_t n) {
+  uint8_t buf[32];
+  if (!readBlock(subclass, buf)) return "READ";
+  for (uint8_t k = 0; k < n; k++) {
+    put16(buf, offs[k], vals[k]);
+    if (!writeByte(CMD_BLOCK_DATA + offs[k], buf[offs[k]]) || !writeByte(CMD_BLOCK_DATA + offs[k] + 1, buf[offs[k] + 1])) {
+      return "WRITE";
+    }
+  }
+  uint8_t sum = 0;
+  for (uint8_t i = 0; i < 32; i++) sum += buf[i];
+  if (!writeByte(CMD_BLOCK_SUM, 255 - sum)) return "CHECKSUM";
+  delay(10);
+  uint8_t back[32];
+  if (!readBlock(subclass, back)) return "VERIFY";
+  for (uint8_t k = 0; k < n; k++) {
+    if (be16(back, offs[k]) != vals[k]) return "VERIFY";
+  }
+  return nullptr;
+}
+
+// CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>[,<TAPV>,<VCHG>]] → OK / ERR CFG <段階>
+// TAPV・VCHG は Chem Data の Taper Voltage・V at Chg Term [mV]（CHEM のあとに 2 つとも付ける）
 // CHEM（3230・1202・3142）を付けると、ケミストリプロファイルが違うときは先に切り替える
 // （切り替えはソフトリセットで有効になるので、切り替え → 設定の書き込み の 2 回に分ける）
 // 手順: ロック解除 → 設定モード（SET_CFGUPDATE）→ ブロックを読む → 変える値を書く → チェックサム → 読み戻して確かめる
 //       → ソフトリセットで設定モードを抜ける（失敗しても必ず送る）→ 元がロック中ならロックし直す
 void writeConfig(const String &args) {
-  long dc, de, tv, tr;
+  long dc, de, tv, tr, tapv = 0, vchg = 0;
   unsigned int chemWant = 0;
-  int n = sscanf(args.c_str(), "%ld,%ld,%ld,%ld,%x", &dc, &de, &tv, &tr, &chemWant);
-  if (n != 4 && n != 5) { Serial.println("ERR CFG FORMAT"); return; }
+  int n = sscanf(args.c_str(), "%ld,%ld,%ld,%ld,%x,%ld,%ld", &dc, &de, &tv, &tr, &chemWant, &tapv, &vchg);
+  if (n != 4 && n != 5 && n != 7) { Serial.println("ERR CFG FORMAT"); return; }
+  if (n == 7 && (tapv < 3000 || tapv > 4500 || vchg < 3500 || vchg > 4500)) { Serial.println("ERR CFG RANGE"); return; }
   int chemIndex = -1;
-  if (n == 5) {
+  if (n >= 5) {
     for (int k = 0; k < 3; k++) if (CHEM_IDS[k] == chemWant) chemIndex = k;
     if (chemIndex < 0) { Serial.println("ERR CFG RANGE"); return; }
   }
@@ -553,30 +591,15 @@ void writeConfig(const String &args) {
     if (!err && (!readChemId(chemNow) || chemNow != CHEM_IDS[chemIndex])) err = "CHEM";
   }
   if (!err && (!writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) || !waitFlag(FLAG_CFGUPMODE, true, 1500))) err = "CFGUPDATE";
-  uint8_t buf[32];
-  if (!err && !readStateBlock(buf)) err = "READ";
   if (!err) {
-    put16(buf, OFF_DC, dc);
-    put16(buf, OFF_DE, de);
-    put16(buf, OFF_TV, tv);
-    put16(buf, OFF_TR, tr);
     const uint8_t offs[] = {OFF_DC, OFF_DE, OFF_TV, OFF_TR};
-    for (uint8_t k = 0; k < 4 && !err; k++) {
-      if (!writeByte(CMD_BLOCK_DATA + offs[k], buf[offs[k]]) || !writeByte(CMD_BLOCK_DATA + offs[k] + 1, buf[offs[k] + 1])) {
-        err = "WRITE";
-      }
-    }
-    if (!err) {
-      uint8_t sum = 0;
-      for (uint8_t i = 0; i < 32; i++) sum += buf[i];
-      if (!writeByte(CMD_BLOCK_SUM, 255 - sum)) err = "CHECKSUM";
-      delay(10);
-    }
-    uint8_t back[32];
-    if (!err && (!readStateBlock(back) || be16(back, OFF_DC) != dc || be16(back, OFF_DE) != de ||
-                 be16(back, OFF_TV) != tv || be16(back, OFF_TR) != tr)) {
-      err = "VERIFY";
-    }
+    const uint16_t vals[] = {(uint16_t)dc, (uint16_t)de, (uint16_t)tv, (uint16_t)tr};
+    err = writeBlockValues(SUBCLASS_STATE, offs, vals, 4);
+  }
+  if (!err && n == 7) {  // ケミストリを切り替えたあとに書く（切り替えで Chem Data が初期値に戻るため）
+    const uint8_t offs[] = {OFF_TAPV, OFF_VCHG};
+    const uint16_t vals[] = {(uint16_t)tapv, (uint16_t)vchg};
+    err = writeBlockValues(SUBCLASS_CHEM_DATA, offs, vals, 2);
   }
   // 設定モードのままにしない
   if (!writeWord(CMD_CONTROL, CTRL_SOFT_RESET) || !waitFlag(FLAG_CFGUPMODE, false, 1500)) {
@@ -658,7 +681,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.8");
+    Serial.println("BQCYCLER,1.9");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");

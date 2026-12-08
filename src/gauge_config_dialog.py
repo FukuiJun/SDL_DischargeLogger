@@ -22,7 +22,8 @@ log = logging.getLogger("sdl.gaugecfg")
 TITLE = "BQ27426 設定"
 # 項目: (キー, 名前, 単位, 入力の桁)
 FIELDS = (("dc", "設計容量", "mAh", 0), ("de", "設計エネルギー", "mWh", 0), ("tv", "終止電圧", "V", 3),
-          ("taper", "テーパー電流", "mA", 0))
+          ("taper", "テーパー電流", "mA", 0), ("tapv", "テーパー電圧", "V", 3), ("vchg", "充電終了電圧", "V", 3))
+VOLTAGE_KEYS = ("tapv", "vchg")  # Chem Data の値（スケッチ 1.9 以降）
 
 
 # ケミストリプロファイルの選択肢（表示, Chem ID）
@@ -37,6 +38,21 @@ def chem_text(chem: str | None) -> str:
 
 class InputError(Exception):
     pass
+
+
+def parse_voltages(texts: dict[str, str]) -> tuple[int, int]:
+    """テーパー電圧・充電終了電圧の入力（V）→ (Taper Voltage mV, V at Chg Term mV)。おかしければ InputError"""
+    out = []
+    for key, name, (lo, hi) in (("tapv", "テーパー電圧", ac.TAPER_VOLTAGE_RANGE),
+                                ("vchg", "充電終了電圧", ac.CHARGE_TERM_VOLTAGE_RANGE)):
+        try:
+            mv = round(float(texts[key].strip()) * 1000)
+        except ValueError:
+            raise InputError(f"{name}を数値で入力してください") from None
+        if not lo <= mv <= hi:
+            raise InputError(f"{name}は {lo / 1000:.3f}〜{hi / 1000:.3f} V で入力してください")
+        out.append(mv)
+    return out[0], out[1]
 
 
 def parse_inputs(texts: dict[str, str]) -> tuple[int, int, int, int]:
@@ -104,6 +120,7 @@ class GaugeConfigDialog:
         self.current: dict[str, tk.Label] = {}
         self.vars: dict[str, tk.StringVar] = {}
         self.boxes: list[BoxEntry] = []
+        self.box_by_key: dict[str, BoxEntry] = {}
         for r, (key, name, unit, _digits) in enumerate(FIELDS, start=1):
             tk.Frame(table, height=1, bg="#e3e6e9").grid(row=2 * r - 1, column=0, columnspan=4, sticky="ew")
             tk.Label(table, text=name, font=f.ui_px(14, True), bg="#ffffff", fg=C["text"], anchor="w").grid(
@@ -120,6 +137,7 @@ class GaugeConfigDialog:
                                                                                              padx=(px(6), 0))
             self.vars[key] = var
             self.boxes.append(box)
+            self.box_by_key[key] = box
         # ケミストリプロファイル（BQ27426 に組み込みの 3 つ。電池の最大充電電圧で選ぶ）
         r = len(FIELDS) + 1
         tk.Frame(table, height=1, bg="#e3e6e9").grid(row=2 * r - 1, column=0, columnspan=4, sticky="ew")
@@ -160,8 +178,9 @@ class GaugeConfigDialog:
         self.busy = busy
         for b in (self.read_btn, self.write_btn, self.close_btn):
             b.set_enabled(not busy)
-        for box in self.boxes:
-            box.set_state("disabled" if busy else "normal")
+        volts_ok = self.config is not None and self.config.taper_voltage is not None
+        for key, box in self.box_by_key.items():
+            box.set_state("disabled" if busy or (key in VOLTAGE_KEYS and not volts_ok) else "normal")
         chem_ok = self.config is not None and self.config.chem is not None
         self.chem_segment.set_enabled(not busy and chem_ok)
         if text:
@@ -173,8 +192,13 @@ class GaugeConfigDialog:
         shown = {"dc": f"{cfg.design_capacity} mAh", "de": f"{cfg.design_energy} mWh",
                  "tv": f"{cfg.terminate_voltage / 1000:.3f} V",
                  "taper": (f"{taper:.0f} mA" if taper else "- mA") + f"（Rate {cfg.taper_rate}）"}
+        for key, mv in (("tapv", cfg.taper_voltage), ("vchg", cfg.charge_term_voltage)):
+            shown[key] = f"{mv / 1000:.3f} V" if mv is not None else "-（スケッチ 1.9 以降）"
         for key, label in self.current.items():
-            label.configure(text=shown[key], fg=C["text"])
+            unknown = key in VOLTAGE_KEYS and cfg.taper_voltage is None
+            label.configure(text=shown[key], fg=C["text-disabled"] if unknown else C["text"])
+        for key in VOLTAGE_KEYS:
+            self.box_by_key[key].set_state("normal" if cfg.taper_voltage is not None else "disabled")
         self.chem_current.configure(text=chem_text(cfg.chem), fg=C["text"] if cfg.chem else C["text-disabled"])
         self.chem_segment.set_enabled(cfg.chem is not None)
         if fill_inputs and cfg.chem:
@@ -184,6 +208,9 @@ class GaugeConfigDialog:
             self.vars["de"].set(str(cfg.design_energy))
             self.vars["tv"].set(f"{cfg.terminate_voltage / 1000:.3f}")
             self.vars["taper"].set(f"{taper:.0f}" if taper else "")
+            if cfg.taper_voltage is not None:
+                self.vars["tapv"].set(f"{cfg.taper_voltage / 1000:.3f}")
+                self.vars["vchg"].set(f"{cfg.charge_term_voltage / 1000:.3f}")
         lines = [f"ロック: {'ロック中（読み書きのときだけ解除して戻します）' if cfg.sealed else '解除されています'}"]
         if cfg.chem == "3230":
             lines.append("ケミストリは初期値（4.35 V 用）です。電池の最大充電電圧が 4.2 V 以下なら 4.2 V を選んでください")
@@ -243,7 +270,16 @@ class GaugeConfigDialog:
         chem = self.chem_var.get() if self.config is not None and self.config.chem is not None else None
         if chem is not None and chem not in ac.CHEM_PROFILES:
             chem = None
+        tapv = vchg = None
+        if chem is not None and self.config.taper_voltage is not None:
+            try:
+                tapv, vchg = parse_voltages({k: v.get() for k, v in self.vars.items()})
+            except InputError as e:
+                self.summary.configure(text=str(e), fg=C["danger"])
+                return
         chem_line = f" / ケミストリ {chem_text(chem)}" if chem else ""
+        if tapv is not None:
+            chem_line += f"\nテーパー電圧 {tapv / 1000:.3f} V / 充電終了電圧 {vchg / 1000:.3f} V"
         text = (f"BQ27426 の設定を書き換えます。\n\n設計容量 {dc} mAh / 設計エネルギー {de} mWh / "
                 f"終止電圧 {tv / 1000:.3f} V / Taper Rate {rate}{chem_line}\n\n"
                 "書き込むと BQ27426 は計算をやり直します。書き込みますか？")
@@ -257,14 +293,16 @@ class GaugeConfigDialog:
             self._set_busy(False)
             self._show_config(cfg, fill_inputs=False)
             ok = ((cfg.design_capacity, cfg.design_energy, cfg.terminate_voltage, cfg.taper_rate) == (dc, de, tv, rate)
-                  and (chem is None or cfg.chem == chem))
+                  and (chem is None or cfg.chem == chem)
+                  and (tapv is None or (cfg.taper_voltage, cfg.charge_term_voltage) == (tapv, vchg)))
             msg = "書き込みました（読み戻して確かめました）" if ok else "書き込みましたが、読み戻した値が違います"
             self.summary.configure(text=msg, fg="#2e7d32" if ok else C["danger"])
             self.on_written(f"BQ27426 の設定を書きました（設計容量 {dc} mAh・設計エネルギー {de} mWh・"
-                            f"終止電圧 {tv / 1000:.3f} V・Taper Rate {rate}{'・ケミストリ ' + chem if chem else ''}）"
+                            f"終止電圧 {tv / 1000:.3f} V・Taper Rate {rate}{'・ケミストリ ' + chem if chem else ''}"
+                            f"{f'・テーパー電圧 {tapv / 1000:.3f} V・充電終了電圧 {vchg / 1000:.3f} V' if tapv else ''}）"
                             if ok else msg)
 
-        self._run(lambda: self.client.write_config(dc, de, tv, rate, chem), done)
+        self._run(lambda: self.client.write_config(dc, de, tv, rate, chem, tapv, vchg), done)
 
     def on_close(self) -> None:
         if self.busy:  # 書き込みの途中で閉じない（設定モードのままにしないため、終わるのを待つ）

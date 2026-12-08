@@ -75,6 +75,8 @@ DESIGN_CAPACITY_RANGE = (1, 32767)      # [mAh]
 DESIGN_ENERGY_RANGE = (0, 32767)        # [mWh]
 TERMINATE_VOLTAGE_RANGE = (2500, 3700)  # [mV]
 TAPER_RATE_RANGE = (1, 2000)            # [0.1 h]（0 だと充電の終わりを判定しない）
+TAPER_VOLTAGE_RANGE = (3000, 4500)      # [mV]（Chem Data の Taper Voltage。満充電と判断する電圧の下限）
+CHARGE_TERM_VOLTAGE_RANGE = (3500, 4500)  # [mV]（Chem Data の V at Chg Term。充電の終わりの電圧）
 # ケミストリプロファイル（BQ27426 に組み込みの 3 つ）。Chem ID → 向いている電池の最大充電電圧
 CHEM_PROFILES = {"1202": "4.2 V", "3230": "4.35 V（初期値）", "3142": "4.4 V"}
 CONFIG_STEPS = {  # ERR CFG <段階> の意味
@@ -102,6 +104,8 @@ class GaugeConfig:
     sealed: bool            # ロック中だった
     itpor: bool | None      # 電源の入り直しで初期値に戻っている（読めなければ None）
     chem: str | None = None  # ケミストリプロファイルの Chem ID（"3230" など。スケッチ 1.7 以前・読めなければ None）
+    taper_voltage: int | None = None        # Taper Voltage [mV]（スケッチ 1.9 以降）
+    charge_term_voltage: int | None = None  # V at Chg Term [mV]（スケッチ 1.9 以降）
 
     @property
     def taper_current(self) -> float | None:
@@ -134,7 +138,9 @@ def parse_config(text: str) -> GaugeConfig:
         return GaugeConfig(design_capacity=int(d["DC"]), design_energy=int(d["DE"]), terminate_voltage=int(d["TV"]),
                            taper_rate=int(d["TR"]), sealed=d.get("SEALED") == "1",
                            itpor=None if itpor < 0 else bool(itpor),
-                           chem=d["CHEM"].upper() if d.get("CHEM", "NA").upper() in CHEM_PROFILES else None)
+                           chem=d["CHEM"].upper() if d.get("CHEM", "NA").upper() in CHEM_PROFILES else None,
+                           taper_voltage=int(d["TAPV"]) if "TAPV" in d else None,
+                           charge_term_voltage=int(d["VCHG"]) if "VCHG" in d else None)
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 
@@ -250,8 +256,12 @@ class ArduinoClient:
         return parse_config(self.query("CFG?", timeout=CONFIG_TIMEOUT))
 
     def write_config(self, design_capacity: int, design_energy: int, terminate_voltage: int,
-                     taper_rate: int, chem: str | None = None) -> GaugeConfig:
-        """BQ27426 に設定を書き、読み戻した設定を返す（スケッチ 1.7 以降。chem（Chem ID）はスケッチ 1.8 以降）"""
+                     taper_rate: int, chem: str | None = None, taper_voltage: int | None = None,
+                     charge_term_voltage: int | None = None) -> GaugeConfig:
+        """BQ27426 に設定を書き、読み戻した設定を返す（スケッチ 1.7 以降。chem（Chem ID）はスケッチ 1.8 以降、
+        taper_voltage・charge_term_voltage [mV] はスケッチ 1.9 以降で、chem と一緒に渡す）"""
+        if (taper_voltage is None) != (charge_term_voltage is None) or (taper_voltage is not None and chem is None):
+            raise ArduinoError("テーパー電圧と充電終了電圧は、ケミストリと一緒に 2 つとも指定してください")
         if chem is not None and chem not in CHEM_PROFILES:
             raise ArduinoError(f"ケミストリプロファイルの Chem ID が正しくありません（{chem}）")
         for value, (lo, hi), name in ((design_capacity, DESIGN_CAPACITY_RANGE, "設計容量"),
@@ -260,14 +270,22 @@ class ArduinoClient:
                                       (taper_rate, TAPER_RATE_RANGE, "Taper Rate")):
             if not lo <= value <= hi:
                 raise ArduinoError(f"{name}が範囲外です（{value}、{lo}〜{hi}）")
+        if taper_voltage is not None:
+            for value, (lo, hi), name in ((taper_voltage, TAPER_VOLTAGE_RANGE, "テーパー電圧"),
+                                          (charge_term_voltage, CHARGE_TERM_VOLTAGE_RANGE, "充電終了電圧")):
+                if not lo <= value <= hi:
+                    raise ArduinoError(f"{name}が範囲外です（{value} mV、{lo}〜{hi} mV）")
         command = f"CFG {design_capacity},{design_energy},{terminate_voltage},{taper_rate}"
         if chem is not None:
             command += f",{chem}"
+        if taper_voltage is not None:
+            command += f",{taper_voltage},{charge_term_voltage}"
         reply = self.query(command, timeout=CONFIG_TIMEOUT)
         if reply != "OK":
             raise _config_error(reply)
         log.info("BQ27426 の設定を書きました: 設計容量 %d mAh・設計エネルギー %d mWh・終止電圧 %d mV・Taper Rate %d・"
-                 "Chem ID %s", design_capacity, design_energy, terminate_voltage, taper_rate, chem or "（変えない）")
+                 "Chem ID %s・Taper Voltage %s・V at Chg Term %s", design_capacity, design_energy, terminate_voltage,
+                 taper_rate, chem or "（変えない）", taper_voltage or "（変えない）", charge_term_voltage or "（変えない）")
         return self.read_config()
 
     def charge_off_safely(self) -> bool:
