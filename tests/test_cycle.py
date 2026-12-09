@@ -58,7 +58,9 @@ def test_parse_reading():
     assert arduino_client.parse_reading("V=4100,I=30,SOC=100,SOH=97,RM=1800,FCC=2100,T=2981,RST=0,FLG=208").full_charge
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").flags is None
     r = arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981,RST=0,FLG=8,SOHW=50")
-    assert r.soh is None and r.soh_raw == 0x50  # 状態 0 でも下位バイトに値がある（BQ27426 が何を返すかの確認用）
+    assert r.soh == 0x50 and r.soh_raw == 0x50  # 状態 0 でも下位バイトの SOH を使う（実機の BQ27426 がこう返す）
+    r = arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981,RST=0,FLG=8,SOHW=0")
+    assert r.soh is None and r.soh_raw == 0  # 下位バイトも 0 なら、まだ
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981,FLG=8,SOHW=NA").soh_raw is None
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").resets is None
     with pytest.raises(GaugeError):

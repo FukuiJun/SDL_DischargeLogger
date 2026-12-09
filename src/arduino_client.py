@@ -79,12 +79,17 @@ def parse_reading(text: str) -> GaugeReading:
     try:
         d = dict(part.split("=", 1) for part in t.split(","))
         soh = int(d["SOH"]) if "SOH" in d else -1
+        soh_raw = _hex_or_none(d.get("SOHW"))
+        if soh_raw is not None and 0 < (soh_raw & 0xFF) <= 100:
+            # BQ27426 は状態（上位バイト）が 0 のままでも下位バイトに SOH を出す（実機で 0x005C = 92 %）。
+            # スケッチは状態 0 を「まだ」として -1 を返すので、生の値があればそちらの下位バイトを使う
+            soh = soh_raw & 0xFF
         return GaugeReading(voltage=int(d["V"]) / 1000, current_ma=float(int(d["I"])), soc=int(d["SOC"]),
                             remaining=int(d["RM"]), full=int(d["FCC"]), temperature=round(int(d["T"]) / 10 - 273.15, 1),
                             soh=soh if 0 <= soh <= 100 else None,
                             resets=int(d["RST"]) if "RST" in d else None,
                             flags=_hex_or_none(d.get("FLG")),
-                            soh_raw=_hex_or_none(d.get("SOHW")))
+                            soh_raw=soh_raw)
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 
