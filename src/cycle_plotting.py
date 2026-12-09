@@ -81,7 +81,7 @@ class CycleLcdPlot(plotting.LcdPlot):
 
 
 class CapacityLcdPlot(plotting.LcdPlot):
-    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC（青）と SOH（白）[%]）。
+    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC（青）と SOH（ピンク）[%]）。
     横軸はメインのグラフと同じ"""
 
     golden = True
@@ -92,7 +92,7 @@ class CapacityLcdPlot(plotting.LcdPlot):
         self.ax_v._sdl_line.set_color(C["lcd-value"])
         self.ax_i._sdl_line.set_color(C["lcd-accent"])
         # SOH は SOC より少し薄く、SOC の線の後ろに描く
-        (self.ax_i._soh_line,) = self.ax_i.plot([], [], color=C["lcd-white"], linewidth=1.8, alpha=0.55,
+        (self.ax_i._soh_line,) = self.ax_i.plot([], [], color=C["lcd-soh"], linewidth=1.8, alpha=0.7,
                                                 zorder=self.ax_i._sdl_line.get_zorder() - 0.5)
         self.ax_i.legend([self.ax_i._sdl_line, self.ax_i._soh_line], ["SOC", "SOH"], loc="lower right",
                          bbox_to_anchor=(1.0, 1.0), frameon=False, labelcolor=C["lcd-label"], fontsize=self._head * 0.85,
