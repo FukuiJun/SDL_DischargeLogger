@@ -43,6 +43,8 @@ class FakeArduino:
         self.temperature_c = 25.0     # BQ27426 の温度 [℃]
         self.soh = 97                 # BQ27426 の SOH [%]（-1 はまだ求めていない）
         self.resets = 0               # BQ27426 のリセットを見た回数（READ? の RST）
+        self.fc_enabled = True        # False にすると満充電（FC）を立てない（BQ27426 が満充電を判断しない場合の模擬）
+        self.send_flags = True        # False にすると READ? に FLG を付けない（古いスケッチの模擬）
         # BQ27426 の設定（CFG?・CFG）。初期値は BQ27426 の初期値。電源の入り直しで初期値に戻ったことを itpor で表す
         self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
         self.sealed = True
@@ -98,7 +100,16 @@ class FakeArduino:
             full = s.capacity_mah
         return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},SOH={self.soh},"
                 f"RM={round(remaining)},FCC={round(full)},T={round((self.temperature_c + 273.15) * 10)},"
-                f"RST={self.resets},FLG=8")
+                f"RST={self.resets}" + (f",FLG={self.flags(current):X}" if self.send_flags else ""))
+
+    def flags(self, current_ma: float) -> int:
+        """BQ27426 の Flags（BAT_DET は常に 1、FC は充電が終止電流で止まった／ほぼ満充電、DSG は放電中）"""
+        f = 0x0008
+        if self.fc_enabled and (self.terminated or self.soc >= 0.999):
+            f |= 0x0200
+        if current_ma < 0:
+            f |= 0x0001
+        return f
 
     # ---- 命令 ----
     def handle(self, line: str) -> str:

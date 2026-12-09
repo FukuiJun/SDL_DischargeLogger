@@ -51,6 +51,23 @@ class GaugeReading:
     temperature: float  # [℃]
     soh: int | None = None  # 劣化度 SOH [%]（BQ27426 がまだ求めていない・古いスケッチは None）
     resets: int | None = None  # BQ27426 のリセットを Arduino が見た回数（スケッチ 1.5 以降。古いスケッチは None）
+    flags: int | None = None   # BQ27426 の Flags()（スケッチ 1.5 以降。読めなければ None）
+
+    @property
+    def full_charge(self) -> bool | None:
+        """BQ27426 が満充電と判断している（Flags の FC）。Flags が無ければ None"""
+        return None if self.flags is None else bool(self.flags & FLAG_FC)
+
+
+FLAG_FC = 0x0200    # Flags の FC：BQ27426 が満充電と判断した（充電の終わりを検出した）
+FLAG_DSG = 0x0001   # Flags の DSG：放電中
+
+
+def _hex_or_none(text: str | None) -> int | None:
+    try:
+        return int(text, 16) if text is not None else None
+    except ValueError:
+        return None  # "NA"（読めなかった）
 
 
 def parse_reading(text: str) -> GaugeReading:
@@ -64,7 +81,8 @@ def parse_reading(text: str) -> GaugeReading:
         return GaugeReading(voltage=int(d["V"]) / 1000, current_ma=float(int(d["I"])), soc=int(d["SOC"]),
                             remaining=int(d["RM"]), full=int(d["FCC"]), temperature=round(int(d["T"]) / 10 - 273.15, 1),
                             soh=soh if 0 <= soh <= 100 else None,
-                            resets=int(d["RST"]) if "RST" in d else None)
+                            resets=int(d["RST"]) if "RST" in d else None,
+                            flags=_hex_or_none(d.get("FLG")))
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 

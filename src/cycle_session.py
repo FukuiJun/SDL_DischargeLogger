@@ -34,11 +34,15 @@ log = logging.getLogger("sdl.cycle")
 PHASE_CHARGE = "充電"
 PHASE_DISCHARGE = "放電"
 PHASE_REST = "休止"            # 充電と放電を切り替えるあいだ（給電も負荷も止める）
-CHARGE_DONE_S = 10.0            # 充電完了：BQ27426 の電流が完了電流以下の状態がこの秒数続いたら（固定）
+CHARGE_DONE_S = 10.0            # 充電完了：BQ27426 の電流が完了電流以下の状態がこの秒数続いたら（固定。Flags を読めないとき）
+# BQ27426 の Flags を読めるとき（スケッチ 1.5 以降）は、満充電の判断（FC）で充電を終える。電流が完了電流以下になっても
+# FC が立たないとき（充電器が先に止めたときなど）は、この秒数続いたら終える（BQ27426 の判定に数十秒〜1 分ほどかかるため長め）
+CHARGE_FC_WAIT_S = 600.0
 START_CHARGE = PHASE_CHARGE     # 充電から始める
 START_DISCHARGE = PHASE_DISCHARGE
 NAME_SUFFIX = "サイクル"        # 出力フォルダ・ファイル名の一番後ろ
 
+CHARGE_END_FULL = "満充電"      # BQ27426 が満充電と判断した（Flags の FC）
 CHARGE_END_CURRENT = "電流"     # 充電電流がしきい値以下で続いた
 CHARGE_END_TIME = "時間"        # 充電の上限時間になった
 
@@ -56,7 +60,8 @@ RECONNECT_ATTEMPTS = 10
 RECONNECT_INTERVAL = 1.0
 
 COLUMNS = ["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]", "電力量[Wh]",
-           "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]", "満充電容量[mAh]", "温度[℃]"]
+           "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]", "満充電容量[mAh]", "温度[℃]",
+           "Flags", "満充電判定"]
 CYCLE_COLUMNS = ["サイクル", "充電時間[s]", "充電完了", "充電量[mAh]", "放電時間[s]", "放電容量[mAh]", "電力量[Wh]",
                  "放電後SOC[%]", "SOH[%]", "満充電容量[mAh]"]
 
@@ -73,6 +78,7 @@ class CycleConditions:
     interval: float             # 取得周期 [s]
     charge_done_ma: float = 10.0   # 充電完了：BQ27426 の電流がこの値以下で
     charge_done_s: float = CHARGE_DONE_S  # この秒数続いたら（画面からは変えない。テストで短くする）
+    charge_fc_wait_s: float = CHARGE_FC_WAIT_S  # Flags を読めるとき、FC が立たなくても終えるまで（テストで短くする）
     charge_max_h: float = 2.0      # 充電の上限時間 [h]
     cycles: int = 1                # 充電 → 放電 をくり返す回数
     final_charge: bool = True      # 最後にもう一度充電して終える
@@ -141,10 +147,12 @@ class CycleSample:
                 it or ("" if self.current is None else f"{self.current:.4f}"),
                 pt or ("" if self.power is None else f"{self.power:.4f}"),
                 f"{self.mah:.3f}", f"{self.wh:.4f}",
-                *(("",) * 7 if g is None else
+                *(("",) * 9 if g is None else
                   (f"{g.voltage:.3f}", f"{g.current_ma:.0f}", str(g.soc), "" if g.soh is None else str(g.soh),
                    str(g.remaining), str(g.full),
-                   f"{g.temperature:.1f}"))]
+                   f"{g.temperature:.1f}",
+                   "" if g.flags is None else f"0x{g.flags:04X}",
+                   "" if g.flags is None else ("1" if g.full_charge else "0")))]
 
 
 @dataclass
@@ -259,7 +267,8 @@ class CycleSession:
         lines = [base or self.base_name or "（未開始）"]
         second = [f"型番: {c.model}"] if c.model else []
         second += [f"放電電流: {c.current:.3f} A", f"終止電圧: {c.cutoff:.3f} V",
-                   f"充電完了: {c.charge_done_ma:g} mA 以下 {c.charge_done_s:g} 秒 または {c.charge_max_h:g} 時間",
+                   f"充電完了: BQ27426 の満充電判定（{c.charge_done_ma:g} mA 以下 {c.charge_fc_wait_s / 60:g} 分でも）"
+                   f" または {c.charge_max_h:g} 時間",
                    f"{c.cycles} サイクル（{c.start_with}から）", f"休止 {c.rest_s:g} 秒"]
         lines.append(" / ".join(second))
         done = [r for r in self.records if r.discharge_mah is not None]
@@ -486,13 +495,19 @@ class CycleSession:
         return self._detector.check(self.phase, since, s.voltage, s.current, s.gauge, self._gauge_invalid)
 
     def _charge_done(self, s: CycleSample) -> str | None:
-        """充電を終える理由（まだなら None）"""
+        """充電を終える理由（まだなら None）。
+        Flags を読めるとき：BQ27426 が満充電と判断（FC）したら終える。電流が完了電流以下のまま charge_fc_wait_s 続いても終える。
+        Flags を読めないとき（古いスケッチ）：電流が完了電流以下の状態が charge_done_s 続いたら終える"""
         c = self.cond
         now = time.monotonic()
-        if s.gauge is not None and s.gauge.current_ma <= c.charge_done_ma:
+        g = s.gauge
+        if g is not None and g.full_charge and now - self.phase_start >= c.charge_done_s - 1e-6:
+            return CHARGE_END_FULL  # 給電を始めた直後に前の FC が残っていることがあるので、少し待ってから見る
+        if g is not None and g.current_ma <= c.charge_done_ma:
             if self.done_since is None:
                 self.done_since = now
-            if now - self.done_since >= c.charge_done_s - 1e-6:
+            wait = c.charge_done_s if g.flags is None else c.charge_fc_wait_s
+            if now - self.done_since >= wait - 1e-6:
                 return CHARGE_END_CURRENT
         elif s.gauge is not None:
             self.done_since = None
@@ -707,6 +722,8 @@ def info_rows(session: CycleSession, result: CycleResult) -> list[list[str]]:
         ["終止電圧[V]", f"{c.cutoff:.3f}"],
         ["充電完了電流[mA]", f"{c.charge_done_ma:g}"],
         ["充電完了時間[s]", f"{c.charge_done_s:g}"],
+        ["充電完了の判定", f"BQ27426 の満充電判定（Flags の FC）。FC が立たなくても完了電流以下が {c.charge_fc_wait_s:g} 秒続いたら完了"
+                          f"（Flags を読めない古いスケッチでは {c.charge_done_s:g} 秒）"],
         ["充電上限[h]", f"{c.charge_max_h:g}"],
         ["サイクル数", str(c.cycles)],
         ["開始", f"{c.start_with}から"],

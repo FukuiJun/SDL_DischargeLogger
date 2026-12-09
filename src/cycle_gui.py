@@ -602,7 +602,7 @@ class CycleApp:
             cycles = "最後の充電" if self.session.final_charging else f"{self.session.cycle}/{c.cycles}"
         chips = [display.fmt_current(cur) if cur is not None else DASH,
                  display.fmt_voltage(cutoff) if cutoff is not None else DASH,
-                 f"{ma:g}mA {sec:g}s" if ma is not None and sec is not None else DASH,
+                 f"満充電/{ma:g}mA" if ma is not None and sec is not None else DASH,  # BQ27426 の満充電の判断が先
                  cycles or DASH, f"{self._shown_interval()} s" if self._shown_interval() else DASH]
         for label, value in zip(self.chip_values, chips):
             label.configure(text=value, fg=C["lcd-dim"] if value == DASH else C["lcd-white"])

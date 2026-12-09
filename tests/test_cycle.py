@@ -54,7 +54,9 @@ def test_parse_reading():
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981").soh == 97
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981").soh is None
     r = arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=97,RM=1800,FCC=2100,T=2981,RST=2,FLG=28")
-    assert r.resets == 2 and r.soh == 97  # スケッチ 1.5 以降（FLG は使わない）
+    assert r.resets == 2 and r.soh == 97 and r.flags == 0x28 and not r.full_charge  # スケッチ 1.5 以降
+    assert arduino_client.parse_reading("V=4100,I=30,SOC=100,SOH=97,RM=1800,FCC=2100,T=2981,RST=0,FLG=208").full_charge
+    assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").flags is None
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").resets is None
     with pytest.raises(GaugeError):
         arduino_client.parse_reading("ERR I2C")
@@ -104,7 +106,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     assert phases == ["充電", "放電", "充電", "放電", "充電"]
     assert not fake.load_on and not ard.charge_enabled and fake.von == 0.0
     assert [rec.cycle for rec in r.records] == [1, 2, 3]
-    assert all(rec.charge_end == "電流" for rec in r.records)
+    assert all(rec.charge_end == "満充電" for rec in r.records)  # BQ27426 の満充電（FC）で充電を終える
     assert all(rec.discharge_mah > 0 for rec in r.records[:2]) and r.records[2].discharge_mah is None
     assert len(s.markers()) == 4
     rows = read_csv(r.csv_path)
@@ -117,7 +119,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     assert [row[0] for row in rows[i + 2:i + 5]] == ["1", "2", "最後の充電"]
     head = rows.index(["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]",
                        "電力量[Wh]", "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]",
-                       "満充電容量[mAh]", "温度[℃]"])
+                       "満充電容量[mAh]", "温度[℃]", "Flags", "満充電判定"])
     data = rows[head + 1:]
     assert {row[3] for row in data} == {"充電", "放電"}
     assert {row[2] for row in data} == {"1", "2", "3"}
@@ -182,7 +184,32 @@ def test_cycle_gauge_error_is_tolerated(bench, tmp_path):
     s.request_stop()
     r = s.wait(10)
     rows = read_csv(r.csv_path)
-    assert any(len(row) == 16 and row[3] == "充電" and row[10] == "" for row in rows)
+    assert any(len(row) == 18 and row[3] == "充電" and row[10] == "" and row[16] == "" for row in rows)
+
+
+def test_cycle_charge_end_without_fc_waits_longer(bench, tmp_path):
+    """FC が立たないときは完了電流以下が charge_fc_wait_s 続いたら終える（BQ27426 の判断を待つ）"""
+    fake, ard = bench
+    ard.fc_enabled = False
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False, charge_fc_wait_s=1.5))
+    s.start()
+    r = s.wait(30)
+    assert [x.charge_end for x in r.records] == ["電流"]
+    assert r.records[0].charge_s >= 1.5
+    rows = read_csv(r.csv_path)
+    assert {row[17] for row in rows if len(row) == 18 and row[3] == "充電"} == {"0"}
+
+
+def test_cycle_charge_end_old_sketch_uses_short_wait(bench, tmp_path):
+    """Flags を返さない古いスケッチでは、これまでどおり完了電流以下 charge_done_s 秒で終える"""
+    fake, ard = bench
+    ard.send_flags = False
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False, charge_fc_wait_s=600))
+    s.start()
+    r = s.wait(30)
+    assert [x.charge_end for x in r.records] == ["電流"]
 
 
 def test_nice_current_axis():
