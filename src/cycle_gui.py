@@ -1172,14 +1172,14 @@ class CycleApp:
             return
         s = self.session
         if s is not None:
-            t, rm, soc = s.capacity_data()
+            t, rm, soc, soh = s.capacity_data()
             markers = s.markers()
         else:
-            t, rm, soc, markers = [], [], [], []
+            t, rm, soc, soh, markers = [], [], [], [], []
         full = self.values.get("full")
         fit = self.time_span is None and s is not None and s.finished and len(t) >= 2
-        w.show_values(self.values.get("rm"), self.values.get("soc"), full)
-        w.update(t, rm, soc, full, self.time_span, fit, markers, force=force)
+        w.show_values(self.values.get("rm"), self.values.get("soc"), full, self.values.get("soh"))
+        w.update(t, rm, soc, full, self.time_span, fit, markers, force=force, soh=soh)
 
     def apply_span(self) -> None:
         try:

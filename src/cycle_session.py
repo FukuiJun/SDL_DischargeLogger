@@ -229,6 +229,7 @@ class CycleSession:
         self._gi: list[float] = []
         self._rm: list[float] = []    # BQ27426 の残容量 [mAh]（容量・SOC のサブウィンドウ）
         self._soc: list[float] = []   # BQ27426 の SOC [%]
+        self._soh: list[float] = []   # BQ27426 の SOH [%]（まだ出ていない点は nan）
 
     # ---- 状態 ----
     @property
@@ -244,10 +245,10 @@ class CycleSession:
         """最後の充電（サイクル数を終えたあと）"""
         return self.cycle > self.cond.cycles
 
-    def capacity_data(self) -> tuple[list[float], list[float], list[float]]:
-        """(経過時間, BQ27426 の残容量 [mAh], SOC [%])。読めなかった点は nan"""
+    def capacity_data(self) -> tuple[list[float], list[float], list[float], list[float]]:
+        """(経過時間, BQ27426 の残容量 [mAh], SOC [%], SOH [%])。読めなかった点は nan"""
         with self._data_lock:
-            return list(self._t), list(self._rm), list(self._soc)
+            return list(self._t), list(self._rm), list(self._soc), list(self._soh)
 
     def graph_data(self) -> tuple[list[float], list[float], list[float], list[float]]:
         """(経過時間, SDL の電圧, BQ27426 の電圧, BQ27426 の電流 [mA])。測れなかった点は nan"""
@@ -581,6 +582,7 @@ class CycleSession:
             self._gi.append(gauge.current_ma if gauge else math.nan)
             self._rm.append(float(gauge.remaining) if gauge else math.nan)
             self._soc.append(float(gauge.soc) if gauge else math.nan)
+            self._soh.append(float(gauge.soh) if gauge and gauge.soh is not None else math.nan)
         self.latest = sample
         self.events.put(("sample", sample))
         return "ok"

@@ -17,7 +17,7 @@ import plotting
 from theme import C, GOLDEN
 
 LOWER = "電流 [mA]（充電 +／放電 −）"
-SOC_LABEL = "SOC [%]"
+SOC_LABEL = "SOC・SOH [%]"
 
 
 def current_ylim(set_current: float | None, gauge_ma: Sequence[float]) -> float:
@@ -81,7 +81,8 @@ class CycleLcdPlot(plotting.LcdPlot):
 
 
 class CapacityLcdPlot(plotting.LcdPlot):
-    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC [%]）。横軸はメインのグラフと同じ"""
+    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC（青）と SOH（白）[%]）。
+    横軸はメインのグラフと同じ"""
 
     golden = True
 
@@ -90,12 +91,23 @@ class CapacityLcdPlot(plotting.LcdPlot):
         self.ax_v.set_title("残容量 [mAh]", loc="left", pad=6, color=C["lcd-label"], fontsize=self._head)
         self.ax_v._sdl_line.set_color(C["lcd-value"])
         self.ax_i._sdl_line.set_color(C["lcd-accent"])
+        # SOH は SOC より少し薄く、SOC の線の後ろに描く
+        (self.ax_i._soh_line,) = self.ax_i.plot([], [], color=C["lcd-white"], linewidth=1.8, alpha=0.55,
+                                                zorder=self.ax_i._sdl_line.get_zorder() - 0.5)
+        self.ax_i.legend([self.ax_i._sdl_line, self.ax_i._soh_line], ["SOC", "SOH"], loc="lower right",
+                         bbox_to_anchor=(1.0, 1.0), frameon=False, labelcolor=C["lcd-label"], fontsize=self._head * 0.85,
+                         ncols=2, handlelength=1.4, borderaxespad=0.0, borderpad=0.1)  # 見出しの行の右（線に重ならない）
 
     def update_capacity(self, t: Sequence[float], rm: Sequence[float], soc: Sequence[float],
                         full: float | None = None, span_hours: float | None = None, fit: bool = False,
-                        markers: Sequence[float] = ()) -> None:
-        """t: 経過時間 [s]、rm: 残容量 [mAh]、soc: SOC [%]、full: 満充電容量 [mAh]（上段の上限の目安）"""
+                        markers: Sequence[float] = (), soh: Sequence[float] = ()) -> None:
+        """t: 経過時間 [s]、rm: 残容量 [mAh]、soc: SOC [%]、full: 満充電容量 [mAh]（上段の上限の目安）、
+        soh: SOH [%]（t と同じ長さ。出ていない点は nan）"""
         self.update(t, rm, soc, None, None, span_hours, fit=fit, markers=markers, lower=SOC_LABEL)
+        if len(soh) == len(t):
+            self.ax_i._soh_line.set_data(*_visible(t, soh, self.ax_i.get_xlim()[0]))
+        else:
+            self.ax_i._soh_line.set_data([], [])
         finite = [x for x in rm if not math.isnan(x)]
         raw = max(max(finite, default=0.0), full or 0.0, 100.0) * 1.05
         step = nice_ceil(raw / 7)  # 目盛りは 8 本くらいまで（3000 mAh なら 0〜3500 を 500 ごと）

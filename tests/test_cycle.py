@@ -816,13 +816,16 @@ def test_capacity_data_and_plot(bench, tmp_path):
     time.sleep(0.5)
     s.request_stop()
     s.wait(10)
-    t, rm, soc = s.capacity_data()
-    assert len(t) == len(rm) == len(soc) >= 2
+    t, rm, soc, soh = s.capacity_data()
+    assert len(t) == len(rm) == len(soc) == len(soh) >= 2 and set(soh) == {97.0}
     assert all(0 <= x <= 100 for x in soc) and all(x > 0 for x in rm)
     plot = cycle_plotting.CapacityLcdPlot(Figure(figsize=(7, 3.6)))
-    plot.update_capacity(t, rm, soc, full=3000)
+    plot.update_capacity(t, rm, soc, full=3000, soh=soh)
+    assert list(plot.ax_i._soh_line.get_ydata()) and set(plot.ax_i._soh_line.get_ydata()) == {97.0}
+    soh_line, soc_line = plot.ax_i._soh_line, plot.ax_i._sdl_line
+    assert soh_line.get_zorder() < soc_line.get_zorder() and soh_line.get_alpha() < 1  # SOH は薄く、SOC の後ろ
     assert plot.ax_v.get_ylim() == (0, 3500) and plot.ax_i.get_ylim() == (0, 100)
-    assert plot.ax_v.get_title(loc="left") == "残容量 [mAh]" and plot.ax_i.get_title(loc="left") == "SOC [%]"
+    assert plot.ax_v.get_title(loc="left") == "残容量 [mAh]" and plot.ax_i.get_title(loc="left") == "SOC・SOH [%]"
 
 
 @needs_display
@@ -841,5 +844,6 @@ def test_cycle_gui_capacity_window(cycle_app, bench):
     assert pump(app.root, lambda: app.values.get("rm") is not None)  # 待機中も残容量を読む
     app._update_capacity(force=True)
     assert w.labels["rm"][0]["text"] != "---" and w.labels["soc"][0]["text"].isdigit()
+    assert w.labels["soh"][0]["text"] == "97"
     w.close()
     assert app.capacity is None
