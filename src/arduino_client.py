@@ -52,6 +52,7 @@ class GaugeReading:
     soh: int | None = None  # 劣化度 SOH [%]（BQ27426 がまだ求めていない・古いスケッチは None）
     resets: int | None = None  # BQ27426 のリセットを Arduino が見た回数（スケッチ 1.5 以降。古いスケッチは None）
     flags: int | None = None   # BQ27426 の Flags()（スケッチ 1.5 以降。読めなければ None）
+    soh_raw: int | None = None  # StateOfHealth() の 2 バイトそのまま（スケッチ 1.10 以降。読めなければ None）
 
     @property
     def full_charge(self) -> bool | None:
@@ -82,7 +83,8 @@ def parse_reading(text: str) -> GaugeReading:
                             remaining=int(d["RM"]), full=int(d["FCC"]), temperature=round(int(d["T"]) / 10 - 273.15, 1),
                             soh=soh if 0 <= soh <= 100 else None,
                             resets=int(d["RST"]) if "RST" in d else None,
-                            flags=_hex_or_none(d.get("FLG")))
+                            flags=_hex_or_none(d.get("FLG")),
+                            soh_raw=_hex_or_none(d.get("SOHW")))
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
 

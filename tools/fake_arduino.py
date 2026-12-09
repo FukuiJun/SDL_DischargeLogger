@@ -18,7 +18,7 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.9"
+IDN = "BQCYCLER,1.10"
 
 
 class FakeArduino:
@@ -100,7 +100,11 @@ class FakeArduino:
             full = s.capacity_mah
         return (f"V={round(voltage * 1000)},I={round(current)},SOC={round(self.soc * 100)},SOH={self.soh},"
                 f"RM={round(remaining)},FCC={round(full)},T={round((self.temperature_c + 273.15) * 10)},"
-                f"RST={self.resets}" + (f",FLG={self.flags(current):X}" if self.send_flags else ""))
+                f"RST={self.resets}" + (f",FLG={self.flags(current):X},SOHW={self.soh_word():X}" if self.send_flags else ""))
+
+    def soh_word(self) -> int:
+        """StateOfHealth() の 2 バイト（上位 = 状態 3（求めた）、下位 = SOH。まだなら 0）"""
+        return 0 if self.soh < 0 else 0x0300 | self.soh
 
     def flags(self, current_ma: float) -> int:
         """BQ27426 の Flags（BAT_DET は常に 1、FC は充電が終止電流で止まった／ほぼ満充電、DSG は放電中）"""

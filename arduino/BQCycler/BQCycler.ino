@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.9
+//   *IDN?    → BQCYCLER,1.10
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -27,6 +27,8 @@
 //   STAT?    → RETRY=<回数>,RST=<回数>,POR=<結果>   読み直した回数・BQ27426 のリセットを見た回数（起動してから）・
 //              ITPOR を最後に消そうとした結果（OK / ERR_… / -）
 //   READ? の末尾に ,RST=<回数>,FLG=<Flags の 16 進>（BQ27426 のリセットの確認用。下の「リセットの検出」）
+//   1.10 から、さらに ,SOHW=<StateOfHealth の 2 バイトそのまま（16 進）>（読めなければ NA）。
+//              下位バイト = SOH [%]、上位バイト = 状態。SOH が -1 のままのとき、BQ27426 が実際に何を返しているかを見る
 //   READ? は 1 つの値につき 3 回まで読み直す（それでも読めないときだけ ERR I2C）
 // 起動直後は給電を停止にする。PC から命令が来ないあいだは最後の状態を保つ。
 
@@ -654,7 +656,8 @@ void replyReading() {
     replyI2cError();
     return;
   }
-  if (!readWord(CMD_SOH, soh)) soh = 0;  // SOH だけ読めないときは -1 を返す（ほかの値は返す）
+  bool haveSoh = readWord(CMD_SOH, soh);
+  if (!haveSoh) soh = 0;  // SOH だけ読めないときは -1 を返す（ほかの値は返す）
   uint16_t flags;
   bool haveFlags = readWord(CMD_FLAGS, flags);
 #if GAUGE_RESET_CHECK
@@ -669,7 +672,9 @@ void replyReading() {
   Serial.print(",T="); Serial.print(t);
   Serial.print(",RST="); Serial.print(resetCount);
   Serial.print(",FLG=");
-  if (haveFlags) Serial.println(flags, HEX); else Serial.println("NA");
+  if (haveFlags) Serial.print(flags, HEX); else Serial.print("NA");
+  Serial.print(",SOHW=");
+  if (haveSoh) Serial.println(soh, HEX); else Serial.println("NA");
   if (needClear) {  // 応答を返してから（1〜2 秒かかることがある）
     Serial.flush();
     needClear = false;
@@ -681,7 +686,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.9");
+    Serial.println("BQCYCLER,1.10");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");

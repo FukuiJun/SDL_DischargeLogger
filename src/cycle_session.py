@@ -61,7 +61,7 @@ RECONNECT_INTERVAL = 1.0
 
 COLUMNS = ["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]", "電力量[Wh]",
            "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]", "満充電容量[mAh]", "温度[℃]",
-           "Flags", "満充電判定"]
+           "Flags", "満充電判定", "SOH生値"]
 CYCLE_COLUMNS = ["サイクル", "充電時間[s]", "充電完了", "充電量[mAh]", "放電時間[s]", "放電容量[mAh]", "電力量[Wh]",
                  "放電後SOC[%]", "SOH[%]", "満充電容量[mAh]"]
 
@@ -147,12 +147,13 @@ class CycleSample:
                 it or ("" if self.current is None else f"{self.current:.4f}"),
                 pt or ("" if self.power is None else f"{self.power:.4f}"),
                 f"{self.mah:.3f}", f"{self.wh:.4f}",
-                *(("",) * 9 if g is None else
+                *(("",) * 10 if g is None else
                   (f"{g.voltage:.3f}", f"{g.current_ma:.0f}", str(g.soc), "" if g.soh is None else str(g.soh),
                    str(g.remaining), str(g.full),
                    f"{g.temperature:.1f}",
                    "" if g.flags is None else f"0x{g.flags:04X}",
-                   "" if g.flags is None else ("1" if g.full_charge else "0")))]
+                   "" if g.flags is None else ("1" if g.full_charge else "0"),
+                   "" if g.soh_raw is None else f"0x{g.soh_raw:04X}"))]
 
 
 @dataclass

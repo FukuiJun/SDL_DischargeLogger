@@ -57,6 +57,9 @@ def test_parse_reading():
     assert r.resets == 2 and r.soh == 97 and r.flags == 0x28 and not r.full_charge  # スケッチ 1.5 以降
     assert arduino_client.parse_reading("V=4100,I=30,SOC=100,SOH=97,RM=1800,FCC=2100,T=2981,RST=0,FLG=208").full_charge
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").flags is None
+    r = arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981,RST=0,FLG=8,SOHW=50")
+    assert r.soh is None and r.soh_raw == 0x50  # 状態 0 でも下位バイトに値がある（BQ27426 が何を返すかの確認用）
+    assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,SOH=-1,RM=1800,FCC=2100,T=2981,FLG=8,SOHW=NA").soh_raw is None
     assert arduino_client.parse_reading("V=4061,I=-512,SOC=85,RM=1800,FCC=2100,T=2981").resets is None
     with pytest.raises(GaugeError):
         arduino_client.parse_reading("ERR I2C")
@@ -112,19 +115,20 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     rows = read_csv(r.csv_path)
     d = {row[0]: row[1:] for row in rows if row}
     assert d["終了理由"] == ["完了"] and d["サイクル数"] == ["2"] and d["最後に充電"] == ["する"]
-    assert d["Arduino"] == ["BQCYCLER,1.9"] and d["備考"] == ["メモ"]
+    assert d["Arduino"] == ["BQCYCLER,1.10"] and d["備考"] == ["メモ"]
     assert "メーカー" not in d and "満充電電圧[V]" not in d  # SDL_CycleLogger では選ばない
     i = rows.index(["サイクル結果"])
     assert rows[i + 1][:3] == ["サイクル", "充電時間[s]", "充電完了"]
     assert [row[0] for row in rows[i + 2:i + 5]] == ["1", "2", "最後の充電"]
     head = rows.index(["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]",
                        "電力量[Wh]", "ゲージ電圧[V]", "ゲージ電流[mA]", "SOC[%]", "SOH[%]", "残容量[mAh]",
-                       "満充電容量[mAh]", "温度[℃]", "Flags", "満充電判定"])
+                       "満充電容量[mAh]", "温度[℃]", "Flags", "満充電判定", "SOH生値"])
     data = rows[head + 1:]
     assert {row[3] for row in data} == {"充電", "放電"}
     assert {row[2] for row in data} == {"1", "2", "3"}
     charge = [row for row in data if row[3] == "充電"]
     assert float(charge[0][10]) > 0  # 充電中の BQ27426 の電流はプラス
+    assert {row[18] for row in data} == {"0x0361"}  # SOH の生値（状態 3・97 %）
     assert {row[12] for row in data} == {"97"} and float(data[0][15]) == pytest.approx(25.0, abs=0.11)  # SOH・温度
     assert rows[i + 1][7:10] == ["放電後SOC[%]", "SOH[%]", "満充電容量[mAh]"] and rows[i + 2][8] == "97"
     assert r.png_path.exists() and not s.paths["partial"].exists()
@@ -184,7 +188,7 @@ def test_cycle_gauge_error_is_tolerated(bench, tmp_path):
     s.request_stop()
     r = s.wait(10)
     rows = read_csv(r.csv_path)
-    assert any(len(row) == 18 and row[3] == "充電" and row[10] == "" and row[16] == "" for row in rows)
+    assert any(len(row) == 19 and row[3] == "充電" and row[10] == "" and row[16] == "" and row[18] == "" for row in rows)
 
 
 def test_cycle_charge_end_without_fc_waits_longer(bench, tmp_path):
@@ -198,7 +202,7 @@ def test_cycle_charge_end_without_fc_waits_longer(bench, tmp_path):
     assert [x.charge_end for x in r.records] == ["電流"]
     assert r.records[0].charge_s >= 1.5
     rows = read_csv(r.csv_path)
-    assert {row[17] for row in rows if len(row) == 18 and row[3] == "充電"} == {"0"}
+    assert {row[17] for row in rows if len(row) == 19 and row[3] == "充電"} == {"0"}
 
 
 def test_cycle_charge_end_old_sketch_uses_short_wait(bench, tmp_path):
