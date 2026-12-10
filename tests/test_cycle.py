@@ -821,11 +821,18 @@ def test_capacity_data_and_plot(bench, tmp_path):
     assert all(0 <= x <= 100 for x in soc) and all(x > 0 for x in rm)
     plot = cycle_plotting.CapacityLcdPlot(Figure(figsize=(7, 3.6)))
     plot.update_capacity(t, rm, soc, full=3000, soh=soh)
-    assert list(plot.ax_i._soh_line.get_ydata()) and set(plot.ax_i._soh_line.get_ydata()) == {97.0}
-    soh_line, soc_line = plot.ax_i._soh_line, plot.ax_i._sdl_line
-    assert soh_line.get_zorder() < soc_line.get_zorder() and soh_line.get_alpha() < 1  # SOH は薄く、SOC の後ろ
+    assert [v for _x, v in plot.soh_marks] == [97.0]  # SOH は変わらないので、初めて出た 1 点だけ数字にする
     assert plot.ax_v.get_ylim() == (0, 3500) and plot.ax_i.get_ylim() == (0, 100)
-    assert plot.ax_v.get_title(loc="left") == "残容量 [mAh]" and plot.ax_i.get_title(loc="left") == "SOC・SOH [%]"
+    assert plot.ax_v.get_title(loc="left") == "残容量 [mAh]" and plot.ax_i.get_title(loc="left") == "SOC [%]"
+
+
+def test_soh_changes():
+    """SOH の数字は、初めて出た点と値が変わった点だけ（nan は飛ばす）"""
+    nan = float("nan")
+    t = [0, 1, 2, 3, 4, 5, 6]
+    soc = [50, 51, nan, 53, 54, 55, 56]
+    soh = [nan, 92, 92, nan, 92, 91, 91]
+    assert cycle_plotting.soh_changes(t, soc, soh) == [(1, 51, 92), (5, 55, 91)]
 
 
 @needs_display

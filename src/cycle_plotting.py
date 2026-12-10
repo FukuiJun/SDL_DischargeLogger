@@ -17,7 +17,8 @@ import plotting
 from theme import C, GOLDEN
 
 LOWER = "電流 [mA]（充電 +／放電 −）"
-SOC_LABEL = "SOC・SOH [%]"
+SOC_LABEL = "SOC [%]"
+SOH_MARKS_MAX = 12  # SOH の更新の数字を出す数（横軸に入るうち新しいほうから）
 
 
 def current_ylim(set_current: float | None, gauge_ma: Sequence[float]) -> float:
@@ -81,8 +82,8 @@ class CycleLcdPlot(plotting.LcdPlot):
 
 
 class CapacityLcdPlot(plotting.LcdPlot):
-    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC（青）と SOH（ピンク）[%]）。
-    横軸はメインのグラフと同じ"""
+    """容量・SOC のサブウィンドウのグラフ（上段: BQ27426 の残容量 [mAh]、下段: SOC [%]）。横軸はメインのグラフと同じ。
+    SOH は線ではなく、値が変わったところ（初めて出たときを含む）に SOC の線の上の点と数字（ピンク）で示す"""
 
     golden = True
 
@@ -91,12 +92,11 @@ class CapacityLcdPlot(plotting.LcdPlot):
         self.ax_v.set_title("残容量 [mAh]", loc="left", pad=6, color=C["lcd-label"], fontsize=self._head)
         self.ax_v._sdl_line.set_color(C["lcd-value"])
         self.ax_i._sdl_line.set_color(C["lcd-accent"])
-        # SOH は SOC より少し薄く、SOC の線の後ろに描く
-        (self.ax_i._soh_line,) = self.ax_i.plot([], [], color=C["lcd-soh"], linewidth=1.8, alpha=0.7,
-                                                zorder=self.ax_i._sdl_line.get_zorder() - 0.5)
-        self.ax_i.legend([self.ax_i._sdl_line, self.ax_i._soh_line], ["SOC", "SOH"], loc="lower right",
-                         bbox_to_anchor=(1.0, 1.0), frameon=False, labelcolor=C["lcd-label"], fontsize=self._head * 0.85,
-                         ncols=2, handlelength=1.4, borderaxespad=0.0, borderpad=0.1)  # 見出しの行の右（線に重ならない）
+        self.ax_i.set_title("● SOH の更新 [%]", loc="right", pad=6, color=C["lcd-soh"], fontsize=self._head * 0.85)
+        (self._soh_dots,) = self.ax_i.plot([], [], linestyle="none", marker="o", markersize=4.5, color=C["lcd-soh"],
+                                           zorder=self.ax_i._sdl_line.get_zorder() + 1)
+        self._soh_texts: list = []
+        self.soh_marks: list[tuple[float, float]] = []  # 描いた SOH の更新（経過時間 [h], SOH [%]）
 
     def update_capacity(self, t: Sequence[float], rm: Sequence[float], soc: Sequence[float],
                         full: float | None = None, span_hours: float | None = None, fit: bool = False,
@@ -104,10 +104,7 @@ class CapacityLcdPlot(plotting.LcdPlot):
         """t: 経過時間 [s]、rm: 残容量 [mAh]、soc: SOC [%]、full: 満充電容量 [mAh]（上段の上限の目安）、
         soh: SOH [%]（t と同じ長さ。出ていない点は nan）"""
         self.update(t, rm, soc, None, None, span_hours, fit=fit, markers=markers, lower=SOC_LABEL)
-        if len(soh) == len(t):
-            self.ax_i._soh_line.set_data(*_visible(t, soh, self.ax_i.get_xlim()[0]))
-        else:
-            self.ax_i._soh_line.set_data([], [])
+        self._draw_soh_marks(t, soc, soh)
         finite = [x for x in rm if not math.isnan(x)]
         raw = max(max(finite, default=0.0), full or 0.0, 100.0) * 1.05
         step = nice_ceil(raw / 7)  # 目盛りは 8 本くらいまで（3000 mAh なら 0〜3500 を 500 ごと）
@@ -120,6 +117,36 @@ class CapacityLcdPlot(plotting.LcdPlot):
         self.ax_i.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:.0f}"))
         for tick in self.ax_v.yaxis.get_major_ticks() + self.ax_i.yaxis.get_major_ticks():
             tick.label1.set_fontproperties(self._tick_font)
+
+    def _draw_soh_marks(self, t: Sequence[float], soc: Sequence[float], soh: Sequence[float]) -> None:
+        """SOH が変わった点（初めて出た点を含む）に、SOC の線の上の点と数字を出す"""
+        for text in self._soh_texts:
+            text.remove()
+        self._soh_texts = []
+        marks = soh_changes(t, soc, soh) if len(soh) == len(t) == len(soc) else []
+        lo, hi = self.ax_i.get_xlim()
+        marks = [m for m in marks if lo <= m[0] / 3600 <= hi][-SOH_MARKS_MAX:]
+        self.soh_marks = [(x / 3600, v) for x, _y, v in marks]
+        self._soh_dots.set_data([x / 3600 for x, _y, _v in marks], [y for _x, y, _v in marks])
+        font = {**self._tick_font, "size": self._head * 0.9}
+        for x, y, v in marks:
+            above = y < 80  # 上の端に近いときは点の下に書く
+            self._soh_texts.append(self.ax_i.annotate(
+                f"{v:.0f}", (x / 3600, y), xytext=(0, 7 if above else -7), textcoords="offset points",
+                ha="center", va="bottom" if above else "top", color=C["lcd-soh"], fontproperties=font, zorder=self._soh_dots.get_zorder()))
+
+
+def soh_changes(t: Sequence[float], soc: Sequence[float], soh: Sequence[float]) -> list[tuple[float, float, float]]:
+    """SOH の値が変わった点 (経過時間 [s], その時の SOC [%], SOH [%])。初めて値が出た点も含む。
+    読めなかった点（nan）は飛ばす（前の値と比べ続ける）。SOC が nan のときは 0 の高さに置く"""
+    out = []
+    last = None
+    for x, y, v in zip(t, soc, soh):
+        if math.isnan(v) or v == last:
+            continue
+        last = v
+        out.append((x, 0.0 if math.isnan(y) else y, v))
+    return out
 
 
 def render_png(path: Path, t: Sequence[float], v: Sequence[float], gv: Sequence[float], gi: Sequence[float],

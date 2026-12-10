@@ -28,7 +28,7 @@ COLORS = {
     "lcd-rule": "#e8892b",
     "lcd-cutoff": "#ff9a4a",
     "lcd-accent": "#5fb4ff",
-    "lcd-soh": "#ffa8d2",     # 容量・SOC のサブウィンドウの SOH の線（薄めのピンク）
+    "lcd-soh": "#ffa8d2",     # 容量・SOC のサブウィンドウの SOH の更新の点と数字（薄めのピンク）
     "lcd-warn": "#ff9a4a",
     "lcd-dim": "#5a5a5a",
     "accent-blue": "#1d5fa8",
