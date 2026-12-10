@@ -28,6 +28,7 @@ COLORS = {
     "lcd-rule": "#e8892b",
     "lcd-cutoff": "#ff9a4a",
     "lcd-accent": "#5fb4ff",
+    "lcd-soh": "#ffa8d2",     # 容量・SOC のサブウィンドウの SOH の更新の点と数字（薄めのピンク）
     "lcd-warn": "#ff9a4a",
     "lcd-dim": "#5a5a5a",
     "accent-blue": "#1d5fa8",
@@ -73,6 +74,16 @@ MPL_NUM_FAMILIES = ["Consolas", "DejaVu Sans Mono"]
 # 画面の拡大率。DESIGN.md の寸法（px）はすべて 100% のときの値で、Windows の表示倍率（125%・150% など）に
 # 合わせてこの倍率をかけて描く（ぼやけないように、アプリを高 DPI 対応にしたうえで自分で拡大する）
 SCALE = 1.0
+
+# 黄金比 φ = 1.618…。SDL_CycleLogger の画面の割り付け（液晶 : 試験条件パネル、電圧グラフ : 電流グラフ）と
+# 数字の大きさの段階（NUM_L → NUM_M → NUM_S。1 段ごとに 1/φ）に使う（SDL_DischargeLogger は前の寸法のまま）
+GOLDEN = (1 + 5 ** 0.5) / 2
+NUM_L, NUM_M, NUM_S = 40, 25, 15   # 液晶の数字 1 段目・2 段目・条件チップ [px]
+
+
+def golden_minor(total: float) -> float:
+    """total を黄金比で 2 つに分けたときの小さいほう（total の約 38.2 %）"""
+    return total / GOLDEN ** 2
 
 
 def set_scale(value: float) -> None:

@@ -8,20 +8,30 @@ import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 # 画面の選択肢 → ファイル名に使う略称
-MAKERS = ["Panasonic", "マクセル"]
-MAKER_ABBR = {"Panasonic": "pana", "マクセル": "maxell"}
+MAKERS = ["Panasonic", "マクセル", "Spard"]
+MAKER_ABBR = {"Panasonic": "pa", "マクセル": "ma", "Spard": "sp"}
 FULL_VOLTAGES = ["4.1V", "4.2V"]
+
+# 放電モード。CC: 電流を一定に（定電流）、CP: 電力を一定に（定電力）、
+# 連続放電: CC で終止電圧まで放電 → 負荷 OFF で待機 → 電流に倍率をかけて放電 … を設定した回数くり返す
+MODE_CC = "CC"
+MODE_CP = "CP"
+MODE_SERIES = "SERIES"
+MODES = [MODE_CC, MODE_CP, MODE_SERIES]
+SERIES_NAME = "連続放電"
+MODE_NAMES = {MODE_CC: "CC", MODE_CP: "CP", MODE_SERIES: SERIES_NAME}  # CSV の「放電モード」
 
 CSV_ENCODING = "utf-8-sig"  # UTF-8 BOM 付き（Excel で文字化けしない）
 CSV_NEWLINE = "\r\n"
 COLUMNS = ["日時", "経過時間[s]", "電圧[V]", "電流[A]", "電力[W]", "放電容量[mAh]", "電力量[Wh]", "区間"]
-# ファイル名にはドットや大文字を使わない（拡張子の . を除く）
+# ファイル名にはドットを使わない（拡張子の . を除く）。大文字は SDL・CP と単位（mA・mV・mW）だけ
 PARTIAL_SUFFIX = "_partial.csv"
 LEGACY_PARTIAL_SUFFIX = ".partial.csv"  # v1.0.5 までの一時ファイル（起動時の検出だけに使う）
-RUN_DIR_SUFFIX = "_SDL"  # 放電 1 回分の出力をまとめるフォルダ <YYYYMMDD_HHMM>_SDL
+RUN_DIR_SUFFIX = "_SDL"  # 放電 1 回分の出力をまとめるフォルダ <YYYYMMDD_HHMM>_SDL_…（make_base_name）
 # 放電開始前に確保されている必要がある空き容量（24 時間分の CSV が約 7MB）
 MIN_FREE_BYTES = 20 * 1024 * 1024
 
@@ -35,6 +45,7 @@ END_REASON_ERROR = "異常終了"
 PHASE_PRE = "前休止"
 PHASE_DISCHARGE = "放電"
 PHASE_POST = "後休止"
+PHASE_WAIT = "待機"   # 連続放電で、終止電圧に達してから次の回の放電までの負荷 OFF
 
 
 # ---- ファイル名 ----
@@ -47,23 +58,64 @@ def sanitize_number(text: str) -> str:
     return "".join(ch for ch in text.lower() if ch in NUMBER_CHARS)[:NUMBER_MAX_LEN]
 
 
-def make_base_name(start: datetime, full_voltage: str | None = None, maker: str | None = None,
-                   number: str | None = None) -> str:
-    """<YYYYMMDD_HHMM>[_<満充電電圧 4v1 など>][_<メーカー略称>][_no<番号>]
-    （未選択・未入力の部分は _ ごと省く。同じ分に重なれば _2 …）"""
-    parts = [start.strftime("%Y%m%d_%H%M")]
-    if full_voltage:
-        parts.append(full_voltage_tag(full_voltage))
+def make_base_name(start: datetime, mode: str, setpoint: float | None, cutoff: float | None,
+                   maker: str | None = None) -> str:
+    """出力フォルダとファイルの名前（同じ名前にする）。
+    CC: <YYYYMMDD_HHMM>_SDL_<放電電流 mA>mA_<終止電圧 mV>mV[_<メーカー略称>]
+    CP: <YYYYMMDD_HHMM>_SDL_CP_<放電電力 mW>mW_<終止電圧 mV>mV[_<メーカー略称>]
+    連続放電: CC と同じ（電流は初期電流）で、一番後ろに _連続放電
+    メーカーが未選択なら _ ごと省く。setpoint は CC・連続放電なら放電電流 [A]、CP なら放電電力 [W]"""
+    return name_from(start.strftime("%Y%m%d_%H%M"), mode, setpoint, cutoff, maker)
+
+
+def name_from(stamp: str, mode: str, setpoint: float | None, cutoff: float | None, maker: str | None) -> str:
+    """make_base_name の日時の部分を文字列で渡す形（待機中の表示では YYYYMMDD_HHMM）。値が未入力なら ?"""
+    parts = [stamp + RUN_DIR_SUFFIX]
+    if mode == MODE_CP:
+        parts += ["CP", _milli(setpoint, "mW")]
+    else:
+        parts.append(_milli(setpoint, "mA"))
+    parts.append(_milli(cutoff, "mV"))
     if maker:
         parts.append(MAKER_ABBR[maker])
-    if number:
-        parts.append("no" + number)
+    if mode == MODE_SERIES:
+        parts.append(SERIES_NAME)
     return "_".join(parts)
 
 
-def full_voltage_tag(full_voltage: str) -> str:
-    """ファイル名に入れる満充電電圧。"4.1V" → "4v1"（ドット・大文字を使わない）"""
-    return full_voltage.strip().rstrip("Vv").replace(".", "v").lower()
+def file_base_name(run_dir_name: str, number: str | None = None) -> str:
+    """出力フォルダの中の CSV・PNG・一時ファイルの名前。フォルダ名に、番号を入れたときだけ _no<番号> を付ける
+    （番号はファイル名だけに入れ、フォルダ名には入れない）"""
+    return f"{run_dir_name}_no{number}" if number else run_dir_name
+
+
+def _milli(value: float | None, unit: str) -> str:
+    """0.400 → '400mA' のように 1000 倍した整数に単位を付ける（入力は小数 3 桁まで）"""
+    return f"{round(value * 1000)}{unit}" if value is not None else f"?{unit}"
+
+
+# ---- 連続放電 ----
+SERIES_MIN_CURRENT = 0.001   # 最後の回の電流の下限 [A]
+CURRENT_STEP = 0.0001      # 倍率をかけた電流を丸める単位 [A]（0.1 mA）
+DEFAULT_RATIO = 0.5        # 倍率の初期値（半分ずつ）
+
+
+def series_currents(initial: float, ratio: float, count: int) -> list[float]:
+    """各回の電流 [A]。初期電流に回ごとに倍率をかける（0.1 mA 単位に四捨五入）。
+    例: 0.4 A・倍率 0.5・4 回 → [0.4, 0.2, 0.1, 0.05]、倍率 1 なら毎回同じ電流"""
+    step, base, r = Decimal(str(CURRENT_STEP)), Decimal(str(initial)), Decimal(str(ratio))
+    return [float((base * r ** k).quantize(step, rounding=ROUND_HALF_UP)) for k in range(count)]
+
+
+def format_ratio(value: float) -> str:
+    """倍率の表示。0.5 → '0.5'、0.75 → '0.75'、1.0 → '1'"""
+    return f"{value:g}"
+
+
+def format_current(value: float) -> str:
+    """電流の表示。小数 3 桁、0.1 mA の桁があるときだけ 4 桁（0.050 / 0.0125）"""
+    text = f"{value:.4f}"
+    return text[:-1] if text.endswith("0") else text
 
 
 def output_paths(folder: Path, base: str) -> dict[str, Path]:
@@ -80,14 +132,9 @@ def unique_base_name(folder: Path, base: str) -> str:
     return candidate
 
 
-def run_dir_name(start: datetime) -> str:
-    """放電 1 回分の出力フォルダの名前 <YYYYMMDD_HHMM>_SDL"""
-    return start.strftime("%Y%m%d_%H%M") + RUN_DIR_SUFFIX
-
-
-def create_run_dir(folder: Path, start: datetime) -> Path:
-    """保存先の中に出力フォルダを作る。同名のフォルダ（またはファイル）があれば _2, _3 … を付ける"""
-    folder, name = Path(folder), run_dir_name(start)
+def create_run_dir(folder: Path, name: str) -> Path:
+    """保存先の中に出力フォルダ（名前は make_base_name）を作る。同名のフォルダ（またはファイル）があれば _2, _3 … を付ける"""
+    folder = Path(folder)
     candidate, n = name, 1
     while True:
         path = folder / candidate
@@ -159,6 +206,10 @@ class Integrator:
         self._last = (elapsed, current, power)
         return self.mah, self.wh
 
+    def restart(self) -> None:
+        """次の add を区切りにする（連続放電の待機をはさんだ放電どうしを、つないで積算しない）"""
+        self._last = None
+
 
 # ---- 測定行 ----
 @dataclass(frozen=True)
@@ -173,7 +224,8 @@ class Sample:
     voltage_text: str = ""
     current_text: str = ""
     power_text: str = ""
-    phase: str = ""  # 区間（PHASE_PRE / PHASE_DISCHARGE / PHASE_POST）
+    phase: str = ""  # 区間（PHASE_PRE / PHASE_DISCHARGE / PHASE_WAIT / PHASE_POST）
+    step: int = 0    # 連続放電の何回目か（放電1・待機1 … と書く）。0 なら区間だけ
 
     def row(self) -> list[str]:
         return [
@@ -184,7 +236,7 @@ class Sample:
             self.power_text or f"{self.power:.4f}",
             f"{self.mah:.3f}",
             f"{self.wh:.4f}",
-            self.phase,
+            f"{self.phase}{self.step}" if self.step else self.phase,
         ]
 
 
@@ -206,11 +258,11 @@ def _csv_line(values: list[str]) -> str:
 class PartialWriter:
     """一時ファイル（<ベース名>_partial.csv）に測定行を 1 行ずつ追記する（毎行 flush）"""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, columns: list[str] = COLUMNS):
         self.path = Path(path)
-        # 新規作成のみ（既存ファイルは上書きしない）
+        # 新規作成のみ（既存ファイルは上書きしない）。columns は列見出し（SDL_CycleLogger は列が違う）
         self._fp = open(self.path, "x", encoding=CSV_ENCODING, newline="")
-        self._write(_csv_line(COLUMNS))
+        self._write(_csv_line(columns))
 
     def _write(self, text: str) -> None:
         self._fp.write(text)
@@ -246,7 +298,7 @@ class TestInfo:
     maker: str | None
     full_voltage: str | None  # "4.1V" など
     model: str
-    current: float
+    current: float | None     # 放電電流 [A]（CP モードのときは None）
     cutoff: float
     mah: float
     wh: float
@@ -258,6 +310,13 @@ class TestInfo:
     post_rest: float = 0.0
     pre_voltage: float | None = None    # 放電前電圧（前休止の最後）[V]
     post_voltage: float | None = None   # 放電後電圧（後休止の最後）[V]
+    mode: str = MODE_CC                 # 放電モード（CC / CP / 連続放電）
+    power: float | None = None          # 放電電力 [W]（CP モードのとき）
+    ratio: float | None = None          # 連続放電で、次の回の電流にかける倍率
+    wait: float | None = None           # 連続放電の待機 [s]
+    count: int | None = None            # 連続放電の放電回数
+    step_currents: tuple[float, ...] = ()  # 連続放電で放電した各回の電流 [A]
+    step_mah: tuple[float, ...] = ()       # 同じく各回の放電容量 [mAh]
 
 
 def format_interval(value: float) -> str:
@@ -282,7 +341,15 @@ def info_lines(info: TestInfo) -> str:
         ["満充電電圧[V]", full],
         ["型番", info.model or ""],
         ["番号", info.number or ""],
-        ["放電電流[A]", f"{info.current:.3f}"],
+        ["放電モード", MODE_NAMES.get(info.mode, info.mode)],
+        # 使わない設定値は空欄にする（行の並びはモードによらず同じ）。連続放電の放電電流は初期電流
+        ["放電電流[A]", f"{info.current:.3f}" if info.current is not None else ""],
+        ["放電電力[W]", f"{info.power:.3f}" if info.power is not None else ""],
+        ["電流の倍率", format_ratio(info.ratio) if info.ratio is not None else ""],
+        ["待機[s]", format_seconds(info.wait) if info.wait is not None else ""],
+        ["放電回数", str(info.count) if info.count is not None else ""],
+        ["各回の電流[A]"] + [format_current(i) for i in info.step_currents],
+        ["各回の放電容量[mAh]"] + [f"{m:.1f}" for m in info.step_mah],
         ["終止電圧[V]", f"{info.cutoff:.3f}"],
         ["放電容量[mAh]", f"{info.mah:.1f}"],
         ["電力量[Wh]", f"{info.wh:.3f}"],

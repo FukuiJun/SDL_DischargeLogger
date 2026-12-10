@@ -1,7 +1,6 @@
 """画面の自動テスト（AC-01, 05, 09, 10 と DESIGN.md D-AC-03 の自動化できる部分）。ディスプレイが無ければスキップ"""
 
 import time
-from pathlib import Path
 
 import pytest
 
@@ -118,10 +117,10 @@ def test_disconnected_state(make_app):
     assert not app.onoff_btn.lit
     assert str(app.onoff_btn.frame["bg"]) == "#c9cdd1"
     assert str(app.graph_btn.button["bg"]) == "#e9ebed"  # 押せないときは灰色
-    assert app.plan_label["text"] == f"保存予定: {Path('YYYYMMDD_HHMM_SDL') / 'YYYYMMDD_HHMM.csv'}"
+    assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV.csv"
     app.radios[1].invoke()
-    app.radios[4].invoke()
-    assert app.plan_label["text"] == f"保存予定: {Path('YYYYMMDD_HHMM_SDL') / 'YYYYMMDD_HHMM_4v1_pana.csv'}"
+    app.radios[5].invoke()  # 4.1V
+    assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_pa.csv"
     assert [c["text"] for c in app.chip_values] == ["0.400 A", "3.500 V", "1.0 s", "4.1 V", "Panasonic"]
 
 
@@ -165,7 +164,8 @@ def test_unselected_can_be_chosen_again(make_app):
     """F-02：起動時は未選択。一度選んだ後でも未選択に戻せる"""
     app = make_app()
     assert app.maker_var.get() == "" and app.full_var.get() == ""
-    assert [str(rb["text"]) for rb in app.radios] == ["未選択", "Panasonic", "マクセル", "未選択", "4.1V", "4.2V"]
+    assert [str(rb["text"]) for rb in app.radios] == ["未選択", "Panasonic", "マクセル", "Spard", "未選択", "4.1V",
+                                                      "4.2V"]
     app.radios[1].invoke()
     assert app.maker_var.get() == "Panasonic"
     assert str(app.radios[1]["fg"]) == "#ffe14a"  # 選択中は黄色の文字
@@ -189,9 +189,10 @@ def test_discharge_auto_stop_saves(make_app, fake, dialogs, tmp_path):
     app.note_text.insert("1.0", "最初")
     start(app)
     assert app.load_label["text"] == "LOAD ON" and app.state_label["text"] == "● 放電中"
-    run_dir = app.session.run_dir  # 保存先の中の出力フォルダ <YYYYMMDD_HHMM>_SDL
-    assert run_dir.parent == tmp_path and run_dir.name.endswith("_SDL") and run_dir.name[:13] == app.session.base_name[:13]
-    assert app.plan_label["text"] == f"保存予定: {Path(run_dir.name) / (app.session.base_name + '.csv')}"
+    run_dir = app.session.run_dir  # 保存先の中の出力フォルダ（中のファイルと同じ名前）
+    assert run_dir.parent == tmp_path and run_dir.name == app.session.base_name
+    assert run_dir.name.endswith("_SDL_400mA_3500mV_ma")
+    assert app._plan_full == f"保存予定: {app.session.base_name}.csv"
     assert app.message_var.get().endswith("放電開始（0.400 A / 終止 3.500 V / Von 3.400 V）")
     assert not any(c[0] == "askyesno" for c in dialogs.calls)  # 初期値（0.400 A / 3.500 V）では確認を出さない
     assert str(app.model_entry["state"]) == "disabled"
@@ -214,11 +215,11 @@ def test_discharge_auto_stop_saves(make_app, fake, dialogs, tmp_path):
     assert "showinfo" in dialogs.names()
     base = app.session.base_name
     csv_path = app.session.run_dir / f"{base}.csv"
-    assert base.endswith("_maxell")
+    assert base.endswith("_ma")
     assert csv_path.exists() and (app.session.run_dir / f"{base}.png").exists()
     assert app.message_var.get().endswith(f"終止電圧に到達しました。保存しました: {csv_path}")
     assert app.state_label["text"] == "完了: 終止電圧到達" and app.load_label["text"] == "LOAD OFF"
-    assert app.plan_label["text"] == f"保存済み: {Path(app.session.run_dir.name) / (base + '.csv')}"
+    assert app._plan_full == f"保存済み: {base}.csv"
     # 自動保存のあとも CSV保存を押せる（もう一度保存すると <ベース名>_2.csv）
     assert enabled(app) == {"onoff_btn": True, "csv_btn": True, "graph_btn": True, "connect_btn": True}
     assert str(app.graph_btn.button["bg"]) == "#b7282e"  # グラフ保存は押せるとき茜色
@@ -286,7 +287,7 @@ def test_onoff_stop_then_csv_save(make_app, fake, dialogs, tmp_path):
     assert pump(app.root, lambda: app.state == "done")
     assert not fake.load_on and not app.onoff_btn.lit
     base = app.session.base_name
-    assert app.plan_label["text"] == "未保存（［CSV保存］で保存）"
+    assert app._plan_full == "未保存（［CSV保存］で保存）"
     assert enabled(app)["csv_btn"]
     assert not (app.session.run_dir / f"{base}.csv").exists() and (app.session.run_dir / f"{base}_partial.csv").exists()
     app.note_text.insert("end", "→保存時点")
@@ -297,7 +298,7 @@ def test_onoff_stop_then_csv_save(make_app, fake, dialogs, tmp_path):
     assert not (app.session.run_dir / f"{base}_partial.csv").exists()
     assert '備考,"メモ→保存時点"' in csv_path.read_text(encoding="utf-8-sig")
     assert app.message_var.get().endswith(f"保存しました: {csv_path}")
-    assert app.plan_label["text"] == f"保存済み: {Path(app.session.run_dir.name) / (base + '.csv')}"
+    assert app._plan_full == f"保存済み: {base}.csv"
     # 保存したあとも何度でも保存できる。上書きせずに _2, _3 … を付ける（備考は押した時点の内容）
     assert enabled(app)["csv_btn"]
     app.note_text.insert("end", "→2回目")
@@ -308,7 +309,7 @@ def test_onoff_stop_then_csv_save(make_app, fake, dialogs, tmp_path):
     assert '備考,"メモ→保存時点→2回目"' in second.read_text(encoding="utf-8-sig")
     assert '備考,"メモ→保存時点"' in csv_path.read_text(encoding="utf-8-sig")  # 1 回目のファイルはそのまま
     assert app.message_var.get().endswith(f"保存しました: {second}")
-    assert app.plan_label["text"] == f"保存済み: {Path(app.session.run_dir.name) / (base + '_2.csv')}"
+    assert app._plan_full == f"保存済み: {base}_2.csv"
     assert enabled(app)["csv_btn"]
 
 
@@ -570,51 +571,46 @@ def test_no_confirm_just_inside_limits(make_app, fake, dialogs, tmp_path):
 
 
 def test_option_checkboxes(make_app, fake, tmp_path, app_dir):
-    """オプションは初期値 ON。Von の表示は終止電圧 −0.1 V。放電中は Von だけ変えられない。設定は保存される"""
+    """オプションは初期値 ON。Von（負荷側終止電圧）はチェックなしでいつも 終止電圧 −0.1 V に設定する。設定は保存される"""
     app = make_app()
-    assert app.keep_awake_var.get() and app.sound_var.get() and app.auto_von_var.get()
-    assert app.von_text.get() == "負荷側終止電圧(終止電圧-0.1V=3.400V)"
+    assert app.keep_awake_var.get() and app.sound_var.get()
+    assert not hasattr(app, "auto_von_chk")
     app.cutoff_var.set("3.2")
-    assert app.von_text.get() == "負荷側終止電圧(終止電圧-0.1V=3.100V)"
-    app.cutoff_var.set("abc")
-    assert app.von_text.get() == "負荷側終止電圧(終止電圧-0.1V)"
+    assert app.read_conditions().von == 3.1
     app.cutoff_var.set("3.500")
     assert app.read_conditions().von == 3.4
-    app.auto_von_chk.invoke()
-    assert app.read_conditions().von is None
-    app.auto_von_chk.invoke()
     connect(app, fake, tmp_path)
     start(app)
     assert fake.von == 3.4 and fake.von_latch is False
-    assert str(app.auto_von_chk["state"]) == "disabled"
     assert str(app.sound_chk["state"]) == "normal" and str(app.keep_awake_chk["state"]) == "normal"
     app.onoff_btn.invoke()
     assert pump(app.root, lambda: app.state == "done")
-    assert str(app.auto_von_chk["state"]) == "normal"
     assert fake.von == 0.0 and fake.von_latch is True  # 終わったら元に戻す
     app.sound_chk.invoke()
     app._remember_settings()
-    assert app.settings.sound is False and app.settings.auto_von is True
+    assert app.settings.sound is False
 
 
-def test_start_without_von_when_unchecked(make_app, fake, tmp_path):
+def test_von_set_even_if_old_settings_turned_it_off(make_app, fake, tmp_path, app_dir):
+    """v1.1.0 までの設定ファイルで［負荷側終止電圧］を OFF にしていても、Von は設定する"""
+    import json
+
+    (app_dir / "sdl_logger_settings.json").write_text(json.dumps({"auto_von": False}), encoding="utf-8")
     app = make_app()
-    app.auto_von_var.set(False)
     connect(app, fake, tmp_path)
     start(app)
-    assert fake.von == 0.0 and not any(":SOUR:VOLT:LEV:ON" in c for c in fake.commands)
-    assert app.message_var.get().endswith("放電開始（0.400 A / 終止 3.500 V）")
+    assert fake.von == 3.4 and fake.von_latch is False
 
 
 def test_von_failure_message(make_app, fake, dialogs, tmp_path):
-    """Von を設定できない SDL では開始せず、チェックを外せば開始できると知らせる"""
+    """Von を設定できない SDL では開始しない"""
     fake.von_supported = False
     app = make_app()
     connect(app, fake, tmp_path)
     app.onoff_btn.invoke()
     assert pump(app.root, lambda: app.state == "idle" and dialogs.calls)
     name, text = dialogs.calls[-1]
-    assert name == "showwarning" and "Von" in text and "チェックを外す" in text
+    assert name == "showwarning" and "Von" in text and "チェックを外す" not in text
     assert not fake.load_on
 
 
@@ -703,7 +699,7 @@ def test_no_sound_when_unchecked(make_app, fake, dialogs, tmp_path, monkeypatch)
 
 
 def test_number_field(make_app, fake, tmp_path):
-    """番号（任意）：英字は小文字、半角の英数字と - _ だけ。ファイル名の末尾と CSV に入る。放電中は変えられない"""
+    """番号（任意）：英字は小文字、半角の英数字と - _ だけ。ファイル名の末尾（フォルダ名には入れない）と CSV に入る。放電中は変えられない"""
     app = make_app()
     app.number_var.set("No.3")
     assert app.number_var.get() == "no3"
@@ -713,10 +709,11 @@ def test_number_field(make_app, fake, tmp_path):
     assert app.number_var.get() == "x" * 20
     app.number_var.set("7")
     app.full_var.set("4.1V")
-    assert app.plan_label["text"] == f"保存予定: {Path('YYYYMMDD_HHMM_SDL') / 'YYYYMMDD_HHMM_4v1_no7.csv'}"
+    assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_no7.csv"
     connect(app, fake, tmp_path)
     start(app)
-    assert app.session.base_name.endswith("_4v1_no7")
+    assert app.session.base_name.endswith("_SDL_400mA_3500mV_no7") and "4v1" not in app.session.base_name
+    assert app.session.run_dir.name.endswith("_SDL_400mA_3500mV")  # フォルダ名には番号を入れない
     assert str(app.number_entry["state"]) == "disabled"
     app.onoff_btn.invoke()
     assert pump(app.root, lambda: app.state == "done")
@@ -836,3 +833,159 @@ def test_stop_post_rest_with_onoff_is_quiet(make_app, fake, dialogs, tmp_path, m
     assert pump(app.root, lambda: app.state == "done")
     assert app.result.end_reason == "終止電圧到達" and app.result.csv_path.exists()
     assert started == [] and "showinfo" not in dialogs.names()
+
+
+def test_cp_mode_switches_setpoint_field(make_app, tmp_path, app_dir):
+    """CP モード：放電モードで「放電電流 [A]」と「放電電力 [W]」の欄が入れ替わり、値は別々に持つ。設定は保存される"""
+    app = make_app()
+    assert app.mode_var.get() == "CC" and app.setpoint_label.get() == "放電電流 [A]"
+    assert [str(rb["text"]) for rb in app.mode_segment.radios] == ["CC 定電流", "CP 定電力", "連続放電"]
+    assert app.power_var.get() == "1.500"  # 初めて起動したときの放電電力
+    app.mode_segment.radios[1].invoke()
+    assert app.setpoint_label.get() == "放電電力 [W]"
+    assert str(app.setpoint_entry["textvariable"]) == str(app.power_var)
+    assert app.mode_label["text"] == "CP"
+    assert app.chip_names[0]["text"] == "電力" and app.chip_values[0]["text"] == "1.500 W"
+    assert pump(app.root, lambda: app.plot.ax_i.get_title(loc="left") == "電力 [W]")  # グラフは次の更新で
+    assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_CP_1500mW_3500mV.csv"
+    app.power_var.set("2.25")
+    cond = app.read_conditions()
+    assert cond.mode == "CP" and cond.power == 2.25 and cond.current is None
+    app.mode_segment.radios[0].invoke()
+    assert app.setpoint_label.get() == "放電電流 [A]" and app.current_var.get() == "0.400"
+    assert app.mode_label["text"] == "CC" and app.chip_values[0]["text"] == "0.400 A"
+    assert pump(app.root, lambda: app.plot.ax_i.get_title(loc="left") == "電流 [A]")
+    app.mode_segment.radios[1].invoke()
+    app.folder_var.set(str(tmp_path))
+    app.on_close()
+    app2 = make_app()
+    assert app2.mode_var.get() == "CP" and app2.power_var.get() == "2.250"
+    assert app2.setpoint_label.get() == "放電電力 [W]"
+
+
+def test_cp_mode_limits_current_at_cutoff(make_app):
+    """CP モード：終止電圧のときの電流（電力 ÷ 終止電圧）が 5 A を超える設定では開始しない"""
+    import gui
+
+    app = make_app()
+    app.mode_var.set("CP")
+    app.cutoff_var.set("3.000")
+    app.power_var.set("15.000")
+    assert app.read_conditions().power == 15.0  # ちょうど 5.000 A
+    app.power_var.set("15.010")
+    with pytest.raises(gui.InputError, match="5.000 A を超えます"):
+        app.read_conditions()
+    app.power_var.set("20.001")
+    with pytest.raises(gui.InputError, match="放電電力は 0.001〜20.000 W"):
+        app.read_conditions()
+
+
+def test_cp_mode_discharge(make_app, fake, dialogs, tmp_path):
+    """CP モードで放電：SDL を CP にして負荷 ON。放電中はモードを変えられない。電力 ÷ 終止電圧が 2A 以上なら確認する"""
+    app = make_app()
+    connect(app, fake, tmp_path)
+    app.mode_var.set("CP")
+    app.power_var.set("6.200")
+    app.cutoff_var.set("3.100")
+    dialogs.answer = False
+    app.onoff_btn.invoke()
+    assert dialogs.calls[-1][0] == "askyesno"
+    assert "・終止電圧での電流が 2.0 A 以上になります（6.200 W ÷ 3.100 V = 2.000 A）\n\n" in dialogs.calls[-1][1]
+    assert app.session is None and not fake.load_on
+    app.power_var.set("1.500")
+    start(app)
+    assert fake.function == "POW" and fake.set_power == 1.5 and fake.load_on
+    assert "放電開始（CP 1.500 W / 終止 3.100 V" in app.message_var.get()
+    assert len(dialogs.calls) == 1  # 6.199 W 以下なら確認しない
+    assert all(str(rb["state"]) == "disabled" for rb in app.mode_segment.radios)
+    assert app.session.base_name.endswith("_SDL_CP_1500mW_3100mV")
+    assert pump(app.root, lambda: len(app.session.snapshot()[0]) >= 2)
+    app.onoff_btn.invoke()
+    assert pump(app.root, lambda: app.state == "done")
+    app.csv_btn.invoke()
+    assert pump(app.root, lambda: app.result is not None and app.result.csv_path is not None)
+    assert "放電モード,CP" in app.result.csv_path.read_text(encoding="utf-8-sig")
+
+
+def test_series_mode_fields(make_app, app_dir, tmp_path):
+    """連続放電：選んだときだけ 倍率・回数・待機 の行が出て、「初期電流」になる。最後の回の電流を出し、1 mA 未満は開始しない。
+    倍率は初期値 0.5、1 より大きい値では開始しない"""
+    import gui
+
+    app = make_app()
+    app.root.update()
+    assert not app.series_cell.winfo_ismapped()
+    app.mode_segment.radios[2].invoke()
+    app.root.update()
+    assert app.series_cell.winfo_ismapped()
+    assert app.setpoint_label.get() == "初期電流 [A]" and app.mode_label["text"] == "CC"
+    assert app.wait_var.get() == "600" and app.count_var.get() == "4" and app.ratio_var.get() == "0.5"
+    assert app.series_hint["text"] == "最終 0.050 A"
+    assert app._plan_full == "保存予定: YYYYMMDD_HHMM_SDL_400mA_3500mV_連続放電.csv"
+    cond = app.read_conditions()
+    assert cond.mode == "SERIES" and cond.current == 0.4 and cond.wait == 600 and cond.count == 4 and cond.ratio == 0.5
+    assert cond.currents == [0.4, 0.2, 0.1, 0.05]
+    app.ratio_var.set("1.1")
+    assert app.series_hint["text"] == "最終 ---"
+    with pytest.raises(gui.InputError, match="1 より大きくはできません"):
+        app.read_conditions()
+    app.ratio_var.set("1")
+    assert app.series_hint["text"] == "最終 0.400 A"
+    app.ratio_var.set("0.8")
+    assert app.series_hint["text"] == "最終 0.2048 A"  # 0.4 × 0.8^3
+    assert app.read_conditions().currents == [0.4, 0.32, 0.256, 0.2048]
+    app.ratio_var.set("0.5")
+    app.count_var.set("10")
+    assert app.series_hint["text"] == "最終 0.0008 A"
+    with pytest.raises(gui.InputError, match="10 回目の電流が 0.0008 A"):
+        app.read_conditions()
+    app.count_var.set("1")
+    with pytest.raises(gui.InputError, match="放電回数は 2〜20 回"):
+        app.read_conditions()
+    app.count_var.set("5")
+    app.wait_var.set("120")
+    app.ratio_var.set("0.75")
+    app.folder_var.set(str(tmp_path))
+    app.on_close()
+    app2 = make_app()
+    assert app2.mode_var.get() == "SERIES" and app2.wait_var.get() == "120" and app2.count_var.get() == "5"
+    assert app2.ratio_var.get() == "0.75"
+
+
+def test_series_mode_discharge(make_app, fake, dialogs, tmp_path):
+    """連続放電で放電：液晶に「n/回数 回目」と電流、待機中は残り時間。待機・回数は放電中は変えられない"""
+    app = make_app()
+    connect(app, fake, tmp_path)
+    app.mode_var.set("SERIES")
+    app.current_var.set("0.400")
+    app.wait_var.set("0.3")
+    app.count_var.set("2")
+    start(app, interval="0.2")
+    assert app.state_label["text"] == "● 放電中  1/2 回目  0.400 A"
+    assert "放電開始（連続放電 初期 0.400 A / 倍率 0.5 / 2 回 / 待機 0.3 s / 終止 3.500 V" in app.message_var.get()
+    assert all(str(b.entry["state"]) == "disabled" for b in (app.wait_box, app.count_box, app.ratio_box))
+    assert app.session.base_name.endswith("_SDL_400mA_3500mV_連続放電")
+    fake.voltage_override = 3.4
+    assert pump(app.root, lambda: app.session.phase == "待機")
+    assert pump(app.root, lambda: "1/2 回目のあと" in app.state_label["text"])
+    assert app.load_label["text"] == "LOAD OFF"
+    assert "0.200 A で 2 回目を放電します" in app.message_var.get()
+    fake.voltage_override = 3.8
+    assert pump(app.root, lambda: app.state_label["text"] == "● 放電中  2/2 回目  0.200 A")
+    assert app.chip_values[0]["text"] == "0.200 A"
+    assert "2 回目を 0.200 A で放電しています" in app.message_var.get()
+    fake.voltage_override = 3.4
+    assert pump(app.root, lambda: app.state == "done")
+    assert "連続放電（2 回）が終わりました。保存しました" in app.message_var.get()
+    text = app.result.csv_path.read_text(encoding="utf-8-sig")
+    assert "放電モード,連続放電" in text and "各回の電流[A],0.400,0.200" in text
+
+
+def test_elide_middle():
+    """保存予定が長いときは途中を … で省き、先頭と末尾を残す"""
+    import gui
+
+    text = "保存予定: 20261120_0930_SDL_400mA_3000mV_pa_連続放電_no3.csv"
+    assert gui.elide_middle(text, 1000, len) == text
+    short = gui.elide_middle(text, 30, len)
+    assert len(short) <= 30 and "…" in short and short.startswith("保存予定: 2") and short.endswith("no3.csv")

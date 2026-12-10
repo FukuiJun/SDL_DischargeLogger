@@ -36,6 +36,35 @@ import theme
 import winicon
 from theme import C, Fonts, px
 
+
+def golden_split(middle: tk.Frame, side: tk.Frame) -> None:
+    """液晶（左） : 試験条件パネル（右） の幅を 黄金比 φ : 1 にする（ウィンドウの大きさが変わっても保つ）。
+    ただし試験条件パネルは SIDE_MIN より狭くしない"""
+    def fit(event) -> None:
+        width = max(px(SIDE_MIN), round(theme.golden_minor(event.width - px(LCD_SIDE_GAP))))
+        if int(side.cget("width")) != width:
+            side.configure(width=width)
+    middle.bind("<Configure>", fit, add="+")
+
+
+class FittedFont:
+    """液晶の数字の段の文字。いつもは size の大きさで、いちばん長い値（sample）が 1 列に収まらない
+    狭い枠では収まる大きさまで小さくする（隣の値と重ならないように）"""
+
+    def __init__(self, root, fonts: Fonts, size: int, columns: int, sample: str, pad: int):
+        self.font = tkfont.Font(root=root, font=fonts.num_px(size))
+        self.full, self.columns, self.sample, self.pad = px(size), columns, sample, pad
+
+    def fit(self, width: int) -> None:
+        column = (width - px(self.pad) * (self.columns - 1)) / self.columns
+        self.font.configure(size=-self.full)
+        need = self.font.measure(self.sample)
+        self.font.configure(size=-(self.full if need <= column else max(int(self.full * column / need), px(12))))
+
+    @property
+    def size(self) -> int:
+        return -int(self.font.cget("size"))
+
 log = logging.getLogger("sdl.gui")
 
 APP_TITLE = "SDL_DischargeLogger"
@@ -44,7 +73,9 @@ POLL_MS = 100
 GRAPH_MS = 500
 IDLE_VOLTAGE_INTERVAL = 1.0
 WINDOW_W, WINDOW_H = 1280, 800
-SIDE_W = 400
+SIDE_W = 400      # 試験条件パネルの幅（固定。SDL_CycleLogger は表示したあと黄金比で決める。golden_split）
+SIDE_MIN = 360    # 試験条件パネルの最小幅（狭い画面でも入力欄が収まる幅）
+LCD_SIDE_GAP = 16  # 液晶と試験条件パネルの間
 # 接続バーに出す機種の説明（IDN の機種名から）
 MODEL_DESCRIPTIONS = {"SDL1020X-E": "SDL1020X-E 200W DC Electronic Load"}
 
@@ -69,9 +100,14 @@ UNSAVED_CLOSE = "保存していないデータがあります。保存して終
 UNSAVED_CLOSE_DETAIL = "はい: 保存して終了\nいいえ: 破棄して終了\nキャンセル: 戻る"
 CLOSE_QUESTION = "放電中です。停止・保存して終了しますか？"
 # 設定の間違いを防ぐため、放電電流がこの値以上・終止電圧がこの値以下なら開始前に確認する
+# （CP モードは、終止電圧のときに流れる電流 = 電力 ÷ 終止電圧 で判断する）
 CONFIRM_CURRENT_A = 2.0
 CONFIRM_CUTOFF_V = 3.0
-VON_OFFSET_V = 0.1  # ［負荷側終止電圧］のとき SDL の Von = 終止電圧 − 0.1 V
+MODE_LABELS = {recorder.MODE_CC: "CC 定電流", recorder.MODE_CP: "CP 定電力", recorder.MODE_SERIES: recorder.SERIES_NAME}
+SETPOINT_LABELS = {recorder.MODE_CC: "放電電流 [A]", recorder.MODE_CP: "放電電力 [W]", recorder.MODE_SERIES: "初期電流 [A]"}
+CHIP_SETPOINT_NAMES = {recorder.MODE_CC: "電流", recorder.MODE_CP: "電力", recorder.MODE_SERIES: "電流"}
+LCD_MODES = {recorder.MODE_SERIES: "CC"}  # 液晶のモード表示（連続放電は SDL を CC で動かす）
+VON_OFFSET_V = 0.1  # 放電開始時に SDL の Von を 終止電圧 − 0.1 V にする（負荷側終止電圧。いつも設定する）
 CLOSE_DETAIL = "はい: 保存して終了\nいいえ: 破棄して終了（データは残りません）\nキャンセル: 放電を続ける"
 
 
@@ -105,13 +141,58 @@ def parse_span(text: str) -> float | None:
 
 
 def condition_warnings(cond) -> list[str]:
-    """開始前に確認したい設定（放電電流 2A 以上・終止電圧 3.0V 以下）"""
+    """開始前に確認したい設定（放電電流 2A 以上・終止電圧 3.0V 以下）。
+    CP モードは、終止電圧のときの電流（電力 ÷ 終止電圧）が 2A 以上になるか"""
     items = []
-    if cond.current >= CONFIRM_CURRENT_A - 1e-9:
+    if cond.mode == recorder.MODE_CP:
+        end_current = cond.power / cond.cutoff
+        if end_current >= CONFIRM_CURRENT_A - 1e-9:
+            items.append(f"終止電圧での電流が {CONFIRM_CURRENT_A:.1f} A 以上になります"
+                         f"（{cond.power:.3f} W ÷ {cond.cutoff:.3f} V = {end_current:.3f} A）")
+    elif cond.current >= CONFIRM_CURRENT_A - 1e-9:
         items.append(f"放電電流が {CONFIRM_CURRENT_A:.1f} A 以上です（設定 {cond.current:.3f} A）")
     if cond.cutoff <= CONFIRM_CUTOFF_V + 1e-9:
         items.append(f"終止電圧が {CONFIRM_CUTOFF_V:.1f} V 以下です（設定 {cond.cutoff:.3f} V）")
     return items
+
+
+def parse_count(text: str) -> int:
+    """連続放電の放電回数（整数）"""
+    lo, hi = settings_mod.COUNT_RANGE
+    try:
+        value = int(text.strip())
+    except ValueError:
+        value = None
+    if value is None or not lo <= value <= hi:
+        raise InputError(f"放電回数は {lo}〜{hi} 回の整数で入力してください")
+    return value
+
+
+def parse_ratio(text: str) -> float:
+    """連続放電で、次の回の電流にかける倍率（1 より大きくはできない）"""
+    lo, hi = settings_mod.RATIO_RANGE
+    try:
+        value = float(text.strip())
+    except ValueError:
+        value = None
+    if value is None or not lo <= value <= hi:
+        raise InputError(f"倍率は {lo:g}〜{hi:g} の範囲で入力してください（1 より大きくはできません）")
+    return value
+
+
+def elide_middle(text: str, max_width: int, measure) -> str:
+    """幅に収まらなければ途中を … で省く（先頭の「保存予定: 」と末尾の _no3.csv などが残るように両端を残す）。
+    measure は文字列の幅 [px] を返す関数"""
+    if measure(text) <= max_width:
+        return text
+    keep = len(text) - 1
+    while keep > 2:
+        head = (keep + 1) // 2
+        short = text[:head] + "…" + text[len(text) - (keep - head):]
+        if measure(short) <= max_width:
+            return short
+        keep -= 1
+    return "…"
 
 
 def format_span(hours: float | None) -> str:
@@ -306,6 +387,8 @@ def screen_scale(root: tk.Tk) -> float:
 
 
 class App:
+    ICON = "app"   # アイコンの名前（paths.ICONS）
+
     def __init__(self, root: tk.Tk):
         self.root = root
         theme.set_scale(screen_scale(root))
@@ -338,7 +421,7 @@ class App:
 
         self._build()
         for var in (self.maker_var, self.full_var, self.current_var, self.cutoff_var, self.interval_var,
-                    self.number_var):
+                    self.number_var, self.mode_var, self.power_var, self.wait_var, self.count_var, self.ratio_var):
             var.trace_add("write", lambda *_: self._refresh())
         self._refresh()
         root.after(POLL_MS, self._poll)
@@ -354,12 +437,14 @@ class App:
         """
         self._icon_images = []
         self._win_icons = None
+        ico = paths.icon_ico(self.ICON)
         try:
             if sys.platform == "win32":
-                if paths.icon_ico().exists():
-                    self.root.iconbitmap(str(paths.icon_ico()))
+                if ico.exists():
+                    self.root.iconbitmap(str(ico))
                 return
-            self._icon_images = [tk.PhotoImage(master=self.root, file=str(p)) for p in paths.icon_pngs() if p.exists()]
+            self._icon_images = [tk.PhotoImage(master=self.root, file=str(p))
+                                 for p in paths.icon_pngs(self.ICON) if p.exists()]
             if self._icon_images:
                 self.root.iconphoto(True, *self._icon_images)
         except tk.TclError as e:
@@ -431,22 +516,32 @@ class App:
         # ②-1 ステータス行
         row = tk.Frame(lcd, bg=bg)
         row.grid(row=0, column=0, sticky="ew", pady=(px(10), px(6)))
-        tk.Label(row, text="CC", font=f.ui_px(13, True), bg=C["mode-chip"], fg=C["lcd-white"], padx=px(10)).pack(side="left")
+        self.mode_label = tk.Label(row, text=recorder.MODE_CC, font=f.ui_px(13, True), bg=C["mode-chip"],
+                                   fg=C["lcd-white"], padx=px(10))
+        self.mode_label.pack(side="left")
         self.load_label = tk.Label(row, text="LOAD OFF", font=f.ui_px(13, True), bg=bg, fg=C["lcd-white"])
         self.load_label.pack(side="left", padx=(px(10), px(0)))
         self.state_label = tk.Label(row, text="未接続", font=f.ui_px(13), bg=bg, fg=C["lcd-label"])
         self.state_label.pack(side="left", padx=(px(10), px(0)))
         self.plan_label = tk.Label(row, text="", font=f.ui_px(13), bg=bg, fg="#c9c9c9", anchor="e")
         self.plan_label.pack(side="right")
+        # 保存予定のファイル名が長いとき（連続放電・番号など）は、状態表示に重ならないよう途中を … で省く
+        self._status_row = row
+        self._plan_full = ""
+        self._plan_font = tkfont.Font(root=self.root, font=f.ui_px(13))
+        row.bind("<Configure>", lambda _e: self._fit_plan())
         hline(lcd, C["lcd-rule"]).grid(row=1, column=0, sticky="ew")
 
         # ②-2 数値表示（3 列×2 段、右揃え）
         grid = tk.Frame(lcd, bg=bg)
         grid.grid(row=2, column=0, sticky="ew", pady=px(8), padx=px(4))
+        self.value_fonts = [FittedFont(self.root, f, 40, 3, "00.000 W", 12),
+                            FittedFont(self.root, f, 30, 3, "0000.0 mAh", 12)]
+        grid.bind("<Configure>", lambda e: [vf.fit(e.width) for vf in self.value_fonts])
         self.value_labels: dict[str, tk.Label] = {}
         for k, key in enumerate(("v", "i", "p", "mah", "wh", "elapsed")):
             grid.columnconfigure(k % 3, weight=1, uniform="val")
-            lbl = tk.Label(grid, text=DASH, font=f.num_px(40 if k < 3 else 30), bg=bg, fg=C["lcd-dim"], anchor="e")
+            lbl = tk.Label(grid, text=DASH, font=self.value_fonts[k // 3].font, bg=bg, fg=C["lcd-dim"], anchor="e")
             lbl.grid(row=k // 3, column=k % 3, sticky="ew", padx=(px(12) if k % 3 else 0, 0))
             self.value_labels[key] = lbl
         hline(lcd, C["lcd-rule"]).grid(row=3, column=0, sticky="ew")
@@ -465,12 +560,15 @@ class App:
         chips = tk.Frame(lcd, bg=bg)
         chips.grid(row=5, column=0, sticky="ew", pady=(px(8), px(12)))
         self.chip_values: list[tk.Label] = []
+        self.chip_names: list[tk.Label] = []
         for k, name in enumerate(("電流", "終止電圧", "取得周期", "満充電", "メーカー")):
             chips.columnconfigure(k, weight=1, uniform="chip")
             border = C["lcd-accent"] if name == "メーカー" else C["chip-border"]
             cell = tk.Frame(chips, bg=bg, highlightthickness=1, highlightbackground=border, pady=px(4))
             cell.grid(row=0, column=k, sticky="ew", padx=(0 if k == 0 else px(3), 0 if k == 4 else px(3)))
-            tk.Label(cell, text=name, font=f.ui_px(12), bg=bg, fg=C["lcd-label"]).pack()
+            name_label = tk.Label(cell, text=name, font=f.ui_px(12), bg=bg, fg=C["lcd-label"])
+            name_label.pack()
+            self.chip_names.append(name_label)
             value = tk.Label(cell, text=DASH, font=f.ui_px(14) if name == "メーカー" else f.num_px(14),
                              bg=bg, fg=C["lcd-white"])
             value.pack()
@@ -507,7 +605,12 @@ class App:
         # 最大 40 文字（貼り付けで超えたときは 40 文字で切る）
         self.model_var.trace_add("write", lambda *_: len(self.model_var.get()) > MODEL_MAX_LEN
                                  and self.model_var.set(self.model_var.get()[:MODEL_MAX_LEN]))
+        self.mode_var = tk.StringVar(value=self.settings.mode)
         self.current_var = tk.StringVar(value=f"{self.settings.current:.3f}")
+        self.power_var = tk.StringVar(value=f"{self.settings.power:.3f}")
+        self.wait_var = tk.StringVar(value=recorder.format_seconds(self.settings.wait))
+        self.count_var = tk.StringVar(value=str(self.settings.count))
+        self.ratio_var = tk.StringVar(value=recorder.format_ratio(self.settings.ratio))
         self.cutoff_var = tk.StringVar(value=f"{self.settings.cutoff:.3f}")
         self.interval_var = tk.StringVar(value=recorder.format_interval(self.settings.interval))
         self.folder_var = tk.StringVar(value=self.settings.folder)
@@ -517,8 +620,19 @@ class App:
         self.number_var = tk.StringVar(value="")
         self.number_var.trace_add("write", lambda *_: self._sanitize_number())
         self.condition_boxes: list[BoxEntry] = []
+        # 放電モード（型番の下）。CP を選ぶと次の行が「放電電力 [W]」になる（電流と電力の値は別々に持つ）
+        tk.Label(form, text="放電モード", **lab).grid(row=1, column=0, sticky="w", pady=px(4))
+        self.mode_segment = Segmented(form, f, self.mode_var, [(MODE_LABELS[m], m) for m in recorder.MODES])
+        self.mode_segment.frame.grid(row=1, column=1, sticky="ew", pady=px(4))
+        self.segments.append(self.mode_segment)
+        self.setpoint_label = tk.StringVar(value=SETPOINT_LABELS[recorder.MODE_CC])
         for r, (label, var, font) in enumerate(rows):
-            tk.Label(form, text=label, **lab).grid(row=r, column=0, sticky="w", pady=px(4))
+            r = r + 1 if r else r  # 放電モードの行の分ずらす
+            r = r + 1 if r >= 3 else r  # 連続放電の 倍率・回数・待機 の行の分ずらす
+            if r == 2:
+                tk.Label(form, textvariable=self.setpoint_label, **lab).grid(row=r, column=0, sticky="w", pady=px(4))
+            else:
+                tk.Label(form, text=label, **lab).grid(row=r, column=0, sticky="w", pady=px(4))
             if r == 0:
                 # 型番と番号は同じ行に並べる（備考の欄を狭くしないため）
                 cell = tk.Frame(form, bg=C["panel"])
@@ -529,6 +643,15 @@ class App:
                 tk.Label(cell, text="番号", **lab).grid(row=0, column=1, padx=(px(10), px(6)))
                 self.number_box = BoxEntry(cell, self.number_var, f.ui_px(13), width=88)
                 self.number_box.frame.grid(row=0, column=2)
+            elif r == 2:
+                # 放電電流（放電電力・初期電流）。連続放電のときは右に最後の回の電流を出す
+                cell = tk.Frame(form, bg=C["panel"])
+                cell.grid(row=r, column=1, sticky="ew", pady=px(4))
+                cell.columnconfigure(0, weight=1)
+                box = BoxEntry(cell, var, font)
+                box.frame.grid(row=0, column=0, sticky="ew")
+                self.series_hint = tk.Label(cell, text="", bg=C["panel"], fg=C["text-sub"], font=f.ui_px(12))
+                self.series_hint.grid(row=0, column=1, padx=(px(10), 0))
             else:
                 box = BoxEntry(form, var, font)
                 box.frame.grid(row=r, column=1, sticky="ew", pady=px(4))
@@ -536,7 +659,22 @@ class App:
         self.condition_boxes.append(self.number_box)
         self.model_entry = self.condition_boxes[0].entry
         self.number_entry = self.number_box.entry
-        r = len(rows)
+        self.setpoint_entry = self.condition_boxes[1].entry  # 放電電流（CC）／放電電力（CP）／初期電流（連続放電）
+        # 連続放電：倍率・放電回数・待機 [s] を 1 行に（連続放電を選んだときだけ表示。備考の欄を狭くしないため）
+        label = tk.Label(form, text="倍率", **lab)
+        label.grid(row=3, column=0, sticky="w", pady=px(4))
+        self.series_cell = tk.Frame(form, bg=C["panel"])
+        self.series_cell.grid(row=3, column=1, sticky="ew", pady=px(4))
+        self.series_widgets: list[tk.Widget] = [label, self.series_cell, self.series_hint]
+        self.ratio_box = BoxEntry(self.series_cell, self.ratio_var, f.num_px(15), width=52)
+        self.ratio_box.frame.pack(side="left")
+        self.count_box = BoxEntry(self.series_cell, self.count_var, f.num_px(15), width=40)
+        self.wait_box = BoxEntry(self.series_cell, self.wait_var, f.num_px(15), width=60)
+        for text, box in (("回数", self.count_box), ("待機[s]", self.wait_box)):
+            tk.Label(self.series_cell, text=text, **lab).pack(side="left", padx=(px(10), px(5)))
+            box.frame.pack(side="left")
+        self.condition_boxes += [self.ratio_box, self.count_box, self.wait_box]
+        r = len(rows) + 2
         tk.Label(form, text="保存先", **lab).grid(row=r, column=0, sticky="w", pady=px(4))
         ff = tk.Frame(form, bg=C["panel"])
         ff.grid(row=r, column=1, sticky="ew", pady=px(4))
@@ -550,8 +688,6 @@ class App:
         # オプション（チェックで任意に選ぶ。状態は設定ファイルに残す）
         self.keep_awake_var = tk.BooleanVar(value=self.settings.keep_awake)
         self.sound_var = tk.BooleanVar(value=self.settings.sound)
-        self.auto_von_var = tk.BooleanVar(value=self.settings.auto_von)
-        self.von_text = tk.StringVar()
         opts = tk.Frame(body, bg=C["panel"])
         opts.pack(fill="x", pady=(px(8), px(0)))
         chk = {"bg": C["panel"], "fg": C["text"], "activebackground": C["panel"], "activeforeground": C["text"],
@@ -559,11 +695,8 @@ class App:
                "anchor": "w", "padx": 0, "pady": px(1), "command": self._on_option_changed}
         self.keep_awake_chk = tk.Checkbutton(opts, text="測定中継続表示", variable=self.keep_awake_var, **chk)
         self.sound_chk = tk.Checkbutton(opts, text="測定終了音", variable=self.sound_var, **chk)
-        self.auto_von_chk = tk.Checkbutton(opts, textvariable=self.von_text, variable=self.auto_von_var, **chk)
-        for c in (self.keep_awake_chk, self.sound_chk, self.auto_von_chk):
+        for c in (self.keep_awake_chk, self.sound_chk):
             c.pack(fill="x")
-        self.cutoff_var.trace_add("write", lambda *_: self._update_von_text())
-        self._update_von_text()
         # オフセット：チェックしたときだけ秒数を編集でき、放電の前後に負荷 OFF のまま電圧を記録する
         self.rest_var = tk.BooleanVar(value=self.settings.rest)
         self.pre_rest_var = tk.StringVar(value=recorder.format_seconds(self.settings.pre_rest))
@@ -634,17 +767,24 @@ class App:
         self._refresh()
 
     def _input_conditions(self) -> tuple:
-        """入力欄の値（不正なら None）。条件チップ・グラフの表示用"""
-        return (try_number(self.current_var.get(), settings_mod.CURRENT_RANGE),
-                try_number(self.cutoff_var.get(), settings_mod.CUTOFF_RANGE),
+        """入力欄の値（不正なら None）。条件チップ・グラフの表示用。
+        (設定値, 終止電圧, 取得周期, 満充電電圧, メーカー, モード)。設定値は CC なら電流、CP なら電力"""
+        mode = self.mode_var.get()
+        if mode == recorder.MODE_CP:
+            setpoint = try_number(self.power_var.get(), settings_mod.POWER_RANGE)
+        else:
+            setpoint = try_number(self.current_var.get(), settings_mod.CURRENT_RANGE)
+        return (setpoint, try_number(self.cutoff_var.get(), settings_mod.CUTOFF_RANGE),
                 try_number(self.interval_var.get(), settings_mod.INTERVAL_RANGE),
-                self.full_var.get() or None, self.maker_var.get() or None)
+                self.full_var.get() or None, self.maker_var.get() or None, mode)
 
     def _shown_conditions(self) -> tuple:
         s = self.session
         if s is not None and self.state in (STARTING, DISCHARGING, RECONNECTING, STOPPING):
             c = s.cond
-            return c.current, c.cutoff, c.interval, c.full_voltage, c.maker
+            # 連続放電は、いまの回の電流を出す
+            setpoint = s.step_current if c.mode == recorder.MODE_SERIES else c.setpoint
+            return setpoint, c.cutoff, c.interval, c.full_voltage, c.maker, c.mode
         return self._input_conditions()
 
     def _refresh(self) -> None:
@@ -671,19 +811,33 @@ class App:
             box.set_state("normal" if s == DISCONNECTED else "readonly")
 
         # ②-1 ステータス行（前休止・後休止のあいだは負荷 OFF）
+        shown = self._shown_conditions()
+        self.mode_label.configure(text=LCD_MODES.get(shown[5], shown[5]))
         load_on = s in (DISCHARGING, RECONNECTING, STOPPING) and self._phase() in (None, recorder.PHASE_DISCHARGE)
         self.load_label.configure(text="LOAD ON" if load_on else "LOAD OFF")
         self._update_state_label()
-        self.plan_label.configure(text=self._plan_text())
+        self._plan_full = self._plan_text()
+        self._fit_plan()
 
-        # ③ 入力（放電中は備考のみ編集可）
+        # ③ 入力（放電中は備考のみ編集可）。放電モードで「放電電流」「放電電力」の欄を入れ替える
         editable = not running
+        mode = self.mode_var.get()
+        self.setpoint_label.set(SETPOINT_LABELS[mode])
+        for widget in self.series_widgets:
+            if mode == recorder.MODE_SERIES:
+                widget.grid()
+            else:
+                widget.grid_remove()
+        if mode == recorder.MODE_SERIES:
+            self._update_series_hint()
+        setpoint_var = self.power_var if mode == recorder.MODE_CP else self.current_var
+        if str(self.setpoint_entry.cget("textvariable")) != str(setpoint_var):
+            self.setpoint_entry.configure(textvariable=setpoint_var)
         for seg in self.segments:
             seg.set_enabled(editable)
         for box in self.condition_boxes:
             box.set_state("normal" if editable else "disabled")
         self.folder_btn.set_enabled(editable)
-        self.auto_von_chk.configure(state="normal" if editable else "disabled")  # Von は開始時に設定する
         self.rest_chk.configure(state="normal" if editable else "disabled")
         for box in self.rest_boxes:
             box.set_state("normal" if editable and self.rest_var.get() else "disabled")
@@ -701,7 +855,8 @@ class App:
         self.graph_btn.set_enabled((s == DONE or (s == IDLE and has_data)) and not self._saving)
 
         # ②-6 条件チップ
-        for label, value in zip(self.chip_values, display.chip_values(*self._shown_conditions())):
+        self.chip_names[0].configure(text=CHIP_SETPOINT_NAMES[shown[5]])
+        for label, value in zip(self.chip_values, display.chip_values(*shown)):
             label.configure(text=value, fg=C["lcd-dim"] if value == DASH else C["lcd-white"])
         self._render_values()
 
@@ -724,17 +879,51 @@ class App:
             STOPPING: ("停止しています…", C["lcd-white"]),
             DONE: (f"完了: {self.result.end_reason}" if self.result else "完了", C["lcd-white"]),
         }[s]
-        if s == DISCHARGING and self.session is not None and self._phase() in (recorder.PHASE_PRE,
-                                                                               recorder.PHASE_POST):
-            remaining = self.session.phase_remaining()
+        session = self.session
+        half = session is not None and session.cond.mode == recorder.MODE_SERIES
+        if s == DISCHARGING and session is not None and self._phase() in (recorder.PHASE_PRE, recorder.PHASE_POST,
+                                                                          recorder.PHASE_WAIT):
+            remaining = session.phase_remaining()
             rest = f" 残り {display.fmt_remaining(remaining)}" if remaining is not None else ""
-            state_text, state_color = f"● {self._phase()}中{rest}", C["lcd-white"]
+            if self._phase() == recorder.PHASE_WAIT:
+                state_text = f"● 待機中  {session.step}/{session.cond.count} 回目のあと{rest}"
+            else:
+                state_text = f"● {self._phase()}中{rest}"
+            state_color = C["lcd-white"]
+        elif s == DISCHARGING and half and self._phase() == recorder.PHASE_DISCHARGE:
+            state_text = (f"● 放電中  {session.step}/{session.cond.count} 回目  "
+                          f"{recorder.format_current(session.step_current)} A")
         self.state_label.configure(text=state_text, fg=state_color)
+        self._fit_plan()
+
+    def _fit_plan(self) -> None:
+        """保存予定を、ステータス行の空いている幅に収める"""
+        width = self._status_row.winfo_width()
+        if width <= 1:  # まだ表示されていない
+            self.plan_label.configure(text=self._plan_full)
+            return
+        used = sum(w.winfo_reqwidth() for w in (self.mode_label, self.load_label, self.state_label)) + px(56)
+        self.plan_label.configure(text=elide_middle(self._plan_full, width - used, self._plan_font.measure))
+
+    def _update_series_hint(self) -> None:
+        """連続放電の最後の回の電流（1 mA を下回るときは赤）"""
+        current = try_number(self.current_var.get(), settings_mod.CURRENT_RANGE)
+        try:
+            count, ratio = parse_count(self.count_var.get()), parse_ratio(self.ratio_var.get())
+        except InputError:
+            count = ratio = None
+        if current is None or count is None or ratio is None:
+            self.series_hint.configure(text="最終 ---", fg=C["text-sub"])
+            return
+        final = recorder.series_currents(current, ratio, count)[-1]
+        low = final < recorder.SERIES_MIN_CURRENT - 1e-9
+        self.series_hint.configure(text=f"最終 {recorder.format_current(final)} A",
+                                 fg=C["danger"] if low else C["text-sub"])
 
     def _plan_text(self) -> str:
         s = self.session
         if self.state in (DISCHARGING, RECONNECTING, STOPPING) and s is not None and s.base_name:
-            return f"保存予定: {Path(s.run_dir.name) / (s.base_name + '.csv')}"
+            return f"保存予定: {s.base_name}.csv"  # 出力フォルダも同じ名前（番号の _no… を除く）
         if self.state == DONE and self.result is not None:
             r = self.result
             if r.pending:
@@ -742,9 +931,10 @@ class App:
             if r.discarded:
                 return "破棄しました"
             if r.csv_path:
-                return f"保存済み: {Path(r.csv_path.parent.name) / r.csv_path.name}"
+                return f"保存済み: {r.csv_path.name}"
             return "保存できませんでした（一時ファイルを残しました）"
-        pattern = display.planned_name_pattern(self.full_var.get() or None, self.maker_var.get() or None,
+        setpoint, cutoff, *_, mode = self._input_conditions()
+        pattern = display.planned_name_pattern(mode, setpoint, cutoff, self.maker_var.get() or None,
                                                self.number_var.get() or None)
         return f"保存予定: {pattern}"  # 日時は開始時に決まる
 
@@ -894,28 +1084,45 @@ class App:
 
     # ================================================================== 放電
     def read_conditions(self) -> Conditions:
-        current = parse_number(self.current_var.get(), "放電電流", *settings_mod.CURRENT_RANGE, "A", 3)
+        mode = self.mode_var.get()
+        current = power = None
+        wait, count, ratio = 0.0, 1, recorder.DEFAULT_RATIO
+        if mode == recorder.MODE_CP:
+            power = parse_number(self.power_var.get(), "放電電力", *settings_mod.POWER_RANGE, "W", 3)
+        elif mode == recorder.MODE_SERIES:
+            current = parse_number(self.current_var.get(), "初期電流", *settings_mod.CURRENT_RANGE, "A", 3)
+            ratio = parse_ratio(self.ratio_var.get())
+            wait = parse_number(self.wait_var.get(), "待機", *settings_mod.WAIT_RANGE, "秒", 0)
+            count = parse_count(self.count_var.get())
+            final = recorder.series_currents(current, ratio, count)[-1]
+            if final < recorder.SERIES_MIN_CURRENT - 1e-9:
+                raise InputError(f"{count} 回目の電流が {recorder.format_current(final)} A になり、"
+                                 f"{recorder.SERIES_MIN_CURRENT:.3f} A を下回ります。"
+                                 "回数を減らすか、初期電流・倍率を上げてください")
+        else:
+            current = parse_number(self.current_var.get(), "放電電流", *settings_mod.CURRENT_RANGE, "A", 3)
         cutoff = parse_number(self.cutoff_var.get(), "終止電圧", *settings_mod.CUTOFF_RANGE, "V", 3)
+        max_current = settings_mod.CURRENT_RANGE[1]
+        if power is not None and power / cutoff > max_current + 1e-9:
+            # 電圧が下がるほど電流が増えるので、終止電圧のときの電流が放電電流の上限を超えないようにする
+            raise InputError(f"終止電圧での電流（{power:.3f} W ÷ {cutoff:.3f} V = {power / cutoff:.3f} A）が "
+                             f"{max_current:.3f} A を超えます。放電電力を下げるか終止電圧を上げてください")
         interval = parse_number(self.interval_var.get(), "取得周期", *settings_mod.INTERVAL_RANGE, "秒", 1)
-        von = round(cutoff - VON_OFFSET_V, 3) if self.auto_von_var.get() else None
+        von = round(cutoff - VON_OFFSET_V, 3)
         pre_rest = post_rest = 0.0
         if self.rest_var.get():
             pre_rest = parse_number(self.pre_rest_var.get(), "オフセット（放電前）", *settings_mod.REST_RANGE, "秒", 0)
             post_rest = parse_number(self.post_rest_var.get(), "オフセット（放電後）", *settings_mod.REST_RANGE, "秒", 0)
         return Conditions(maker=self.maker_var.get() or None, full_voltage=self.full_var.get() or None,
                           model=self.model_var.get().strip(), current=current, cutoff=cutoff, interval=interval,
-                          von=von, number=self.number_var.get(), pre_rest=pre_rest, post_rest=post_rest)
+                          von=von, number=self.number_var.get(), pre_rest=pre_rest, post_rest=post_rest,
+                          mode=mode, power=power, wait=wait, count=count, ratio=ratio)
 
     def _sanitize_number(self) -> None:
         text = self.number_var.get()
         clean = recorder.sanitize_number(text)
         if clean != text:
             self.number_var.set(clean)
-
-    def _update_von_text(self) -> None:
-        cutoff = try_number(self.cutoff_var.get(), settings_mod.CUTOFF_RANGE)
-        detail = f"={cutoff - VON_OFFSET_V:.3f}V" if cutoff is not None else ""
-        self.von_text.set(f"負荷側終止電圧(終止電圧-{VON_OFFSET_V:.1f}V{detail})")
 
     def _on_option_changed(self) -> None:
         self._refresh()
@@ -943,7 +1150,14 @@ class App:
             return
         if not self._confirm_discard(UNSAVED_START):
             return
-        self.current_var.set(f"{cond.current:.3f}")
+        if cond.mode == recorder.MODE_CP:
+            self.power_var.set(f"{cond.power:.3f}")
+        else:
+            self.current_var.set(f"{cond.current:.3f}")
+        if cond.mode == recorder.MODE_SERIES:
+            self.wait_var.set(recorder.format_seconds(cond.wait))
+            self.count_var.set(str(cond.count))
+            self.ratio_var.set(recorder.format_ratio(cond.ratio))
         self.cutoff_var.set(f"{cond.cutoff:.3f}")
         self.interval_var.set(recorder.format_interval(cond.interval))
         if self.rest_var.get():
@@ -975,15 +1189,22 @@ class App:
     def _discharge_message(self, session: DischargeSession) -> None:
         c = session.cond
         von = f" / Von {c.von:.3f} V" if c.von is not None else ""
-        self.message(f"放電開始（{c.current:.3f} A / 終止 {c.cutoff:.3f} V{von}）")
+        self.message(f"放電開始（{c.setpoint_text} / 終止 {c.cutoff:.3f} V{von}）")
 
     def _on_phase(self, phase: str) -> None:
-        """前休止 → 放電、放電 → 後休止 に変わった"""
+        """前休止 → 放電、放電 → 後休止、連続放電の 放電 → 待機 → 放電 に変わった"""
         self._refresh()
-        if self.session is None:
+        s = self.session
+        if s is None:
             return
-        if phase == recorder.PHASE_DISCHARGE:
-            self._discharge_message(self.session)
+        if phase == recorder.PHASE_DISCHARGE and s.step > 1:
+            self.message(f"待機を終えて {s.step} 回目を {recorder.format_current(s.step_current)} A で放電しています")
+        elif phase == recorder.PHASE_WAIT:
+            following = recorder.format_current(s.cond.currents[s.step])
+            self.message(f"{s.step} 回目が終止電圧に到達しました。{recorder.format_seconds(s.cond.wait)} 秒待機してから "
+                         f"{following} A で {s.step + 1} 回目を放電します（［ON/OFF］で終了）")
+        elif phase == recorder.PHASE_DISCHARGE:
+            self._discharge_message(s)
         elif phase == recorder.PHASE_POST:
             self.message(f"終止電圧に到達しました。負荷 OFF のまま "
                          f"{recorder.format_seconds(self.session.cond.post_rest)} 秒記録します（［ON/OFF］で終了）")
@@ -1085,6 +1306,9 @@ class App:
         else:
             head = {recorder.END_REASON_CUTOFF: "終止電圧に到達しました。",
                     recorder.END_REASON_MANUAL: "停止しました。"}.get(result.end_reason, f"{result.end_reason}で停止しました。")
+            if session is not None and session.cond.mode == recorder.MODE_SERIES \
+                    and result.end_reason == recorder.END_REASON_CUTOFF:
+                head = f"{recorder.SERIES_NAME}（{session.cond.count} 回）が終わりました。"
             text, level = f"{head}保存しました: {result.csv_path}", "info"
         if result.messages and level == "info":
             level = "error"
@@ -1137,13 +1361,15 @@ class App:
                 pass  # ウィンドウを閉じた後
 
     def _graph_source(self):
-        """(経過時間, 電圧, 電流, 終止電圧, 放電電流設定)。放電前は入力中の終止電圧の線だけ"""
+        """(経過時間, 電圧, 下段の値, 終止電圧, 下段の設定値, 下段の見出し)。放電前は入力中の終止電圧の線だけ。
+        下段は CC モードなら電流、CP モードなら電力"""
         s = self.session
         if s is not None and self.state != DISCONNECTED:
-            t, v, i = s.snapshot()
-            return t, v, i, s.cond.cutoff, s.cond.current
-        current, cutoff, *_ = self._input_conditions()
-        return [], [], [], cutoff, current
+            t, v, lower = s.graph_data()
+            return t, v, lower, s.cond.cutoff, s.cond.setpoint, s.cond.lower_graph
+        setpoint, cutoff, *_, mode = self._input_conditions()
+        lower = plotting.LOWER_POWER if mode == recorder.MODE_CP else plotting.LOWER_CURRENT
+        return [], [], [], cutoff, setpoint, lower
 
     def _graph_markers(self) -> list[float]:
         """負荷を ON・OFF にした時刻の縦線（オフセットを入れたとき）"""
@@ -1151,16 +1377,16 @@ class App:
         return s.markers() if s is not None and self.state != DISCONNECTED else []
 
     def _draw_graph(self, force: bool = False) -> None:
-        t, v, i, cutoff, current = self._graph_source()
+        t, v, i, cutoff, current, lower = self._graph_source()
         # 横軸が自動なら、放電が終わったあとは測定時間に合わせる（測定中は伸びていく分の余裕を持たせる）
         s = self.session
         fit = self.time_span is None and s is not None and s.finished and len(t) >= 2
         markers = self._graph_markers()
-        key = (id(self.session), len(t), cutoff, current, self.time_span, fit, tuple(markers))
+        key = (id(self.session), len(t), cutoff, current, lower, self.time_span, fit, tuple(markers))
         if not force and key == self._graph_key:
             return
         self._graph_key = key
-        self.plot.update(t, v, i, cutoff, current, self.time_span, fit=fit, markers=markers)
+        self.plot.update(t, v, i, cutoff, current, self.time_span, fit=fit, markers=markers, lower=lower)
         self.canvas.draw_idle()
 
     def apply_span(self) -> None:
@@ -1177,7 +1403,7 @@ class App:
             self._draw_graph(force=True)
 
     def on_save_graph(self) -> None:
-        t, v, i, cutoff, current = self._graph_source()
+        t, v, i, cutoff, setpoint, lower = self._graph_source()
         folder = Path(self.folder_var.get())
         now = datetime.now()
         s = self.session
@@ -1186,9 +1412,11 @@ class App:
             lines = s.title_lines()
         else:
             path = folder / f"graph_{now:%Y%m%d_%H%M%S}.png"
-            lines = plotting.png_title_lines(None, self.model_var.get().strip(), current, cutoff)
+            cp = lower == plotting.LOWER_POWER
+            lines = plotting.png_title_lines(None, self.model_var.get().strip(), None if cp else setpoint, cutoff,
+                                             power=setpoint if cp else None)
         try:
-            plotting.render_png(path, t, v, i, cutoff, current, lines, markers=self._graph_markers())
+            plotting.render_png(path, t, v, i, cutoff, setpoint, lines, markers=self._graph_markers(), lower=lower)
         except Exception as e:  # noqa: BLE001
             log.exception("グラフを保存できません")
             self.message(f"グラフを保存できませんでした: {path}", "error")
@@ -1230,7 +1458,20 @@ class App:
             pass
         if self.folder_var.get():
             s.folder = self.folder_var.get()
+        s.mode = self.mode_var.get()
+        value = try_number(self.wait_var.get(), settings_mod.WAIT_RANGE)
+        if value is not None:
+            s.wait = value
+        try:
+            s.count = parse_count(self.count_var.get())
+        except InputError:
+            pass
+        try:
+            s.ratio = parse_ratio(self.ratio_var.get())
+        except InputError:
+            pass
         for name, var, rng in (("current", self.current_var, settings_mod.CURRENT_RANGE),
+                               ("power", self.power_var, settings_mod.POWER_RANGE),
                                ("cutoff", self.cutoff_var, settings_mod.CUTOFF_RANGE),
                                ("interval", self.interval_var, settings_mod.INTERVAL_RANGE)):
             value = try_number(var.get(), rng)
@@ -1238,7 +1479,6 @@ class App:
                 setattr(s, name, value)
         s.keep_awake = self.keep_awake_var.get()
         s.sound = self.sound_var.get()
-        s.auto_von = self.auto_von_var.get()
         s.rest = self.rest_var.get()
         for name, var in (("pre_rest", self.pre_rest_var), ("post_rest", self.post_rest_var)):
             value = try_number(var.get(), settings_mod.REST_RANGE)
@@ -1334,7 +1574,7 @@ class App:
     def _apply_taskbar_icon(self) -> None:
         """Windows：タイトルバー（小）とタスクバー・Alt+Tab（大）の両方にアプリのアイコンを設定する"""
         if sys.platform == "win32":
-            self._win_icons = winicon.apply(self.root, paths.icon_ico())
+            self._win_icons = winicon.apply(self.root, paths.icon_ico(self.ICON))
 
     def _after_shown(self) -> None:
         self._apply_taskbar_icon()
