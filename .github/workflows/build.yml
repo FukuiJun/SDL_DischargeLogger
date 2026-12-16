@@ -125,6 +125,64 @@ jobs:
           Write-Host ("起動時間（ウィンドウ表示まで）: " + (($times | ForEach-Object { "{0:N2}秒" -f $_ }) -join " / "))
           if ($times[1] -gt 10 -or $times[2] -gt 10) { throw "起動に 10 秒以上かかっています" }
 
+      # SDL_CycleLogger（2 つ目の exe）も起動してウィンドウが出ることを確かめる
+      - name: Smoke test SDL_CycleLogger
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "smoke_cycle"
+          Copy-Item dist\SDL_CycleLogger $dir -Recurse
+          $exePath = Join-Path $dir "SDL_CycleLogger.exe"
+          if (-not (Test-Path $exePath)) { throw "dist\SDL_CycleLogger\SDL_CycleLogger.exe がありません" }
+          $ready = Join-Path $env:RUNNER_TEMP "ready-cycle.txt"
+          $env:SDL_LOGGER_READY_FILE = $ready
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $exePath -PassThru
+          while (-not (Test-Path $ready)) {
+            if ($p.HasExited) { throw "SDL_CycleLogger.exe が終了しました（終了コード $($p.ExitCode)）" }
+            if ($sw.Elapsed.TotalSeconds -gt 90) { throw "90 秒たっても SDL_CycleLogger のウィンドウが表示されません" }
+            Start-Sleep -Milliseconds 20
+          }
+          Write-Host ("SDL_CycleLogger の起動時間: {0:N2}秒" -f $sw.Elapsed.TotalSeconds)
+          Start-Sleep -Seconds 1
+
+          # アイコン（CycleLogger 用の循環矢印）を撮影して Artifacts（titlebar）に保存する。
+          # タスクバー用の大きいアイコンが設定され、矢印のオレンジの画素があるかを確かめる
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class WinC {
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+          }
+          "@
+          $h = [WinC]::FindWindow([NullString]::Value, "SDL_CycleLogger")
+          if ($h -eq [IntPtr]::Zero) { $p.Refresh(); $h = $p.MainWindowHandle }
+          if ($h -eq [IntPtr]::Zero) { throw "SDL_CycleLogger のウィンドウが見つかりません" }
+          [WinC]::SetForegroundWindow($h) | Out-Null
+          Start-Sleep -Milliseconds 500
+          New-Item -ItemType Directory -Force -Path shots | Out-Null
+          $r = New-Object WinC+RECT
+          [WinC]::GetWindowRect($h, [ref]$r) | Out-Null
+          $bmp = New-Object System.Drawing.Bitmap 420, 60
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+          $bmp.Save((Join-Path (Get-Location) "shots\cycle_titlebar.png"))
+          $big = [WinC]::SendMessage($h, 0x7F, [IntPtr]1, [IntPtr]0)
+          if ($big -eq [IntPtr]::Zero) { throw "SDL_CycleLogger：タスクバー用の大きいアイコンが設定されていません" }
+          $ib = [System.Drawing.Icon]::FromHandle($big).ToBitmap()
+          $ib.Save((Join-Path (Get-Location) "shots\cycle_taskbar_icon.png"))
+          $orange = 0
+          for ($x = 0; $x -lt $ib.Width; $x++) { for ($y = 0; $y -lt $ib.Height; $y++) {
+            $c = $ib.GetPixel($x, $y)
+            if ($c.A -gt 128 -and $c.R -gt 200 -and $c.G -gt 90 -and $c.G -lt 200 -and $c.B -lt 110) { $orange++ }
+          } }
+          Write-Host "SDL_CycleLogger のタスクバー用アイコン（$($ib.Width)x$($ib.Height)）のオレンジの画素: $orange"
+          if ($orange -lt 10) { throw "SDL_CycleLogger のアイコンが循環矢印になっていません（shots/cycle_taskbar_icon.png を参照）" }
+          taskkill /PID $p.Id /T /F | Out-Null
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -132,21 +190,59 @@ jobs:
           path: shots/
           if-no-files-found: ignore
 
+      # 「ソ」などを含む名前のフォルダ（Shift_JIS の 2 バイト目が「\」）に置いても起動できることを確かめる。
+      # Tcl が同梱のライブラリを見つけられないときは、英数字のパスへコピーして起動する（src/tkstart.py）
+      - name: Smoke test in a folder with Japanese name
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "自作ソフト"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          foreach ($app in @("SDL_DischargeLogger", "SDL_CycleLogger")) {
+            $dir = Join-Path $root $app
+            Copy-Item "dist\$app" $dir -Recurse
+            $ready = Join-Path $env:RUNNER_TEMP "ready-jp-$app.txt"
+            $env:SDL_LOGGER_READY_FILE = $ready
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = Start-Process -FilePath (Join-Path $dir "$app.exe") -PassThru
+            while (-not (Test-Path $ready)) {
+              if ($p.HasExited) {
+                Get-ChildItem $dir -Filter *.log | ForEach-Object { Get-Content $_.FullName -Encoding utf8 }
+                throw "$app.exe が「自作ソフト」フォルダで起動できません（終了コード $($p.ExitCode)）"
+              }
+              if ($sw.Elapsed.TotalSeconds -gt 90) { throw "90 秒たっても $app のウィンドウが表示されません（自作ソフト）" }
+              Start-Sleep -Milliseconds 50
+            }
+            Write-Host ("$app（自作ソフト）の起動時間: {0:N2}秒" -f $sw.Elapsed.TotalSeconds)
+            Get-ChildItem $dir -Filter *.log | ForEach-Object { Get-Content $_.FullName -Encoding utf8 | Select-String "Tcl" }
+            taskkill /PID $p.Id /T /F | Out-Null
+            Start-Sleep -Seconds 1
+          }
+
       - name: Collect files
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path out | Out-Null
           Copy-Item dist\SDL_DischargeLogger out -Recurse
           Copy-Item README.md out\SDL_DischargeLogger
+          Copy-Item dist\SDL_CycleLogger out -Recurse
+          Copy-Item README.md out\SDL_CycleLogger
+          Copy-Item arduino\BQCycler out\SDL_CycleLogger\BQCycler -Recurse   # Arduino のスケッチ
 
       - uses: actions/upload-artifact@v4
         with:
           name: SDL_DischargeLogger
-          path: out/
+          path: out/SDL_DischargeLogger/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SDL_CycleLogger
+          path: out/SDL_CycleLogger/
           if-no-files-found: error
 
       # リリースするときだけ（タグ vX.Y.Z のプッシュ／Run workflow でバージョン指定）：
-      # Releases に SDL_DischargeLogger-vX.Y.Z.zip（展開すると SDL_DischargeLogger フォルダ。中に exe・_internal・README.md）を載せる
+      # Releases に SDL_DischargeLogger-vX.Y.Z.zip と SDL_CycleLogger-vX.Y.Z.zip を載せる（アプリごとに別の zip。
+      # 展開するとそれぞれのフォルダ。中に exe・_internal・README.md。SDL_CycleLogger には Arduino のスケッチ BQCycler も）
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_version != '')
         shell: pwsh
@@ -166,33 +262,39 @@ jobs:
             throw "タグ $tag と src\main.py の VERSION ($version) が一致しません。タグは v$version にしてください（VERSION を変える場合は先にコミット）"
           }
           $zip = "SDL_DischargeLogger-$tag.zip"
+          $cycleZip = "SDL_CycleLogger-$tag.zip"
           Compress-Archive -Path out\SDL_DischargeLogger -DestinationPath $zip
+          Compress-Archive -Path out\SDL_CycleLogger -DestinationPath $cycleZip
           $notes = @"
           ## ダウンロードと導入
-          1. 下の **$zip** をダウンロード（「Source code」はソースコードで、exe は入っていません）
-          2. zip を右クリック →「すべて展開」すると **SDL_DischargeLogger** フォルダができます
-          3. フォルダごと好きな場所に置き、中の **SDL_DischargeLogger.exe** をダブルクリック
+          使うアプリの zip をダウンロードしてください（「Source code」はソースコードで、exe は入っていません）。
+          - **$zip** … SDL_DischargeLogger（放電の記録）
+          - **$cycleZip** … SDL_CycleLogger（Arduino で充電を切り替える充放電サイクル試験。Arduino のスケッチ BQCycler 入り）
+
+          1. zip を右クリック →「すべて展開」すると、アプリの名前のフォルダができます
+          2. フォルダごと好きな場所に置き、中の exe（**SDL_DischargeLogger.exe** または **SDL_CycleLogger.exe**）をダブルクリック
              （Python・NI-VISA などのインストールは不要。exe だけを取り出しても動きません。同じフォルダの _internal が必要です）
-          4. 設定ファイル・ログ・保存先の初期値は exe と同じフォルダです。書き込めるフォルダ（C:\Program Files 以外）に置いてください
-          5. v1.0.8 以前（exe 1 つの形）から移る場合は、前の exe の隣の sdl_logger_settings.json を新しいフォルダにコピーすると設定を引き継げます
+          3. 設定ファイル・ログ・保存先の初期値は exe と同じフォルダです。書き込めるフォルダ（C:\Program Files 以外）に置いてください
+          4. v1.0.8 以前（exe 1 つの形）から移る場合は、前の exe の隣の sdl_logger_settings.json を新しいフォルダにコピーすると設定を引き継げます
 
           PC と SDL1020X-E の LAN 設定・使い方は同梱の README.md を参照してください。
+          SDL_CycleLogger で使う Arduino（Uno R4 WiFi）のスケッチは SDL_CycleLogger\BQCycler フォルダにあります。
 
           ## 注意
-          - CC 設定・負荷 ON/OFF・Von の SCPI コマンド（SPEC.md Q-02）は実機での確認前です。
-            Von を設定できないと表示されたら、［負荷側終止電圧］のチェックを外すと今までどおり使えます。
-            うまく動かないときは、exe と同じフォルダの sdl_logger.log を添えて連絡してください
+          - CC・CP 設定・負荷 ON/OFF・Von の SCPI コマンド（SPEC.md Q-02）は実機での確認前です。
+            Von を設定できないと表示されて放電を開始できないときは、
+            exe と同じフォルダの sdl_logger.log を添えて連絡してください
           "@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             # 既にリリースがある場合（画面から先に作った等）は添付だけ行う
-            gh release upload $tag $zip --clobber
+            gh release upload $tag $zip $cycleZip --clobber
             gh release edit $tag --title "SDL_DischargeLogger $tag"
           } elseif ($env:EVENT_NAME -eq "workflow_dispatch") {
             # タグが無ければ、このビルドのコミットにタグを付けてリリースを作る
-            gh release create $tag $zip --title "SDL_DischargeLogger $tag" --notes $notes --target $env:GITHUB_SHA
+            gh release create $tag $zip $cycleZip --title "SDL_DischargeLogger $tag" --notes $notes --target $env:GITHUB_SHA
           } else {
-            gh release create $tag $zip --title "SDL_DischargeLogger $tag" --notes $notes --verify-tag
+            gh release create $tag $zip $cycleZip --title "SDL_DischargeLogger $tag" --notes $notes --verify-tag
           }
           if ($LASTEXITCODE -ne 0) { throw "リリースの作成・添付に失敗しました" }
           Write-Host "Release: https://github.com/${{ github.repository }}/releases/tag/$tag"
