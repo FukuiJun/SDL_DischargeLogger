@@ -312,7 +312,7 @@ class CycleSession:
                 raise CycleStartError(f"SDL に Von（{c.von:.3f} V）を設定できませんでした: {e}") from e
         start_time = datetime.now()
         try:
-            self.run_dir = recorder.create_run_dir(self.folder, run_name(start_time, c))
+            self.run_dir = recorder.create_run_dir(self.folder, run_name(start_time, c), c.model)
         except OSError as e:
             self._restore_von()
             raise CycleStartError(f"保存先にフォルダを作れません: {self.folder}（{e}）") from e
@@ -321,7 +321,7 @@ class CycleSession:
         try:
             self._writer = PartialWriter(self.paths["partial"], COLUMNS)
         except OSError as e:
-            recorder.remove_dir_if_empty(self.run_dir)
+            recorder.remove_dir_if_empty(self.run_dir, self.folder)
             self._restore_von()
             raise CycleStartError(f"一時ファイルを作れません: {self.paths['partial']}（{e}）") from e
         self.start_time = start_time
@@ -334,7 +334,7 @@ class CycleSession:
             self.sdl.load_off_safely()
             self._writer.close()
             _unlink(self.paths["partial"])
-            recorder.remove_dir_if_empty(self.run_dir)
+            recorder.remove_dir_if_empty(self.run_dir, self.folder)
             self._restore_von()
             raise CycleStartError(f"{first}を開始できません: {e}") from e
         log.info("サイクル試験開始 %s 放電 %.3fA 終止 %.3fV 充電完了 %gmA/%gs 上限 %gh %d サイクル %sから 休止 %gs "

@@ -271,7 +271,7 @@ class DischargeSession:
         # 番号を入れたときは、ファイル名だけ末尾に _no<番号> を付ける
         try:
             self.run_dir = recorder.create_run_dir(
-                self.folder, recorder.make_base_name(start_time, c.mode, c.setpoint, c.cutoff, c.maker))
+                self.folder, recorder.make_base_name(start_time, c.mode, c.setpoint, c.cutoff, c.maker), c.model)
         except OSError as e:
             self.client.load_off_safely()
             self._restore_von()
@@ -286,7 +286,7 @@ class DischargeSession:
             if self._writer is not None:
                 self._writer.close()
                 _unlink(self.paths["partial"])
-            recorder.remove_dir_if_empty(self.run_dir)
+            recorder.remove_dir_if_empty(self.run_dir, self.folder)
             self._restore_von()
             raise StartError(f"一時ファイルを作れません: {self.paths['partial']}（{e}）") from e
 
@@ -339,7 +339,7 @@ class DischargeSession:
         if result is None or not result.pending:
             return
         _unlink(self.paths["partial"])
-        recorder.remove_dir_if_empty(self.run_dir)
+        recorder.remove_dir_if_empty(self.run_dir, self.folder)
         result.pending = False
         result.discarded = True
         log.info("保存せずに破棄 %s", self.base_name)
@@ -585,7 +585,7 @@ class DischargeSession:
             self._save(result, end_time)
         else:
             _unlink(self.paths["partial"])
-            recorder.remove_dir_if_empty(self.run_dir)
+            recorder.remove_dir_if_empty(self.run_dir, self.folder)
         self.result = result
         self._finished.set()
         self.events.put(("finished", result))

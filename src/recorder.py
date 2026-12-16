@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
@@ -132,9 +133,22 @@ def unique_base_name(folder: Path, base: str) -> str:
     return candidate
 
 
-def create_run_dir(folder: Path, name: str) -> Path:
-    """保存先の中に出力フォルダ（名前は make_base_name）を作る。同名のフォルダ（またはファイル）があれば _2, _3 … を付ける"""
+NO_MODEL_DIR = "型番なし"  # 型番を入れなかったときのフォルダ
+
+
+def model_dir_name(model: str) -> str:
+    """型番 → 型番ごとのフォルダの名前（Windows で使えない文字は _ に。空なら「型番なし」）"""
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", (model or "").strip()).strip(" .")
+    return name or NO_MODEL_DIR
+
+
+def create_run_dir(folder: Path, name: str, model: str | None = None) -> Path:
+    """保存先の中に出力フォルダ（名前は make_base_name）を作る。同名のフォルダ（またはファイル）があれば _2, _3 … を付ける。
+    model を渡すと、保存先の中の型番ごとのフォルダ（なければ作る）の中に作る"""
     folder = Path(folder)
+    if model is not None:
+        folder = folder / model_dir_name(model)
+        folder.mkdir(exist_ok=True)
     candidate, n = name, 1
     while True:
         path = folder / candidate
@@ -146,21 +160,28 @@ def create_run_dir(folder: Path, name: str) -> Path:
             candidate = f"{name}_{n}"
 
 
-def remove_dir_if_empty(path: Path | None) -> None:
+def remove_dir_if_empty(path: Path | None, base: Path | None = None) -> None:
+    """空のフォルダを消す。base（保存先）を渡すと、その間の空になった型番のフォルダも消す"""
     if path is None:
         return
     try:
         path.rmdir()  # 空でなければ OSError で何もしない
     except OSError:
-        pass
+        return
+    if base is not None and path.parent != Path(base) and path.parent.parent == Path(base):
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
 
 
 def find_partial_files(folder: Path) -> list[Path]:
-    """保存先と、その中の出力フォルダ（*_SDL*）にある一時ファイル"""
+    """保存先と、その中の出力フォルダ（*_SDL*）・型番のフォルダの中の出力フォルダにある一時ファイル"""
     folder = Path(folder)
     found: set[Path] = set()
     try:
-        for pattern in (f"*{PARTIAL_SUFFIX}", f"*{LEGACY_PARTIAL_SUFFIX}", f"*{RUN_DIR_SUFFIX}*/*{PARTIAL_SUFFIX}"):
+        for pattern in (f"*{PARTIAL_SUFFIX}", f"*{LEGACY_PARTIAL_SUFFIX}", f"*{RUN_DIR_SUFFIX}*/*{PARTIAL_SUFFIX}",
+                        f"*/*{RUN_DIR_SUFFIX}*/*{PARTIAL_SUFFIX}"):
             found.update(p for p in folder.glob(pattern) if p.is_file())
     except OSError:
         return []

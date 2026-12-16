@@ -96,7 +96,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     sdl, a = clients(fake, ard)
     s = CycleSession(sdl, a, tmp_path, cond(), note="メモ")
     s.start()
-    assert s.base_name.endswith("_SDL_1000mA_3000mV_サイクル_no7") and s.run_dir.name.endswith("_3000mV_サイクル")
+    assert s.base_name.endswith("_SDL_1000mA_3000mV_サイクル_no7") and s.run_dir.name.endswith("_3000mV_サイクル") and s.run_dir.parent == tmp_path / "NCR18650B"
     assert ard.charge_enabled and not fake.load_on and fake.von == 2.9
     phases = []
     end = time.monotonic() + 60

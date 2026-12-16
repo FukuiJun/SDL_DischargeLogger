@@ -235,6 +235,25 @@ def test_find_partial_files(tmp_path):
     assert recorder.find_partial_files(tmp_path) == [tmp_path / "a_partial.csv", tmp_path / "b.partial.csv"]
 
 
+def test_model_dirs(tmp_path):
+    """出力フォルダは型番ごとのフォルダの中に作る。型番なしは「型番なし」。破棄で空になれば型番のフォルダも消す"""
+    assert recorder.model_dir_name("NCR18650B") == "NCR18650B"
+    assert recorder.model_dir_name('a/b:c*?') == "a_b_c__" and recorder.model_dir_name("  ") == "型番なし"
+    run = recorder.create_run_dir(tmp_path, "20261216_1000_SDL_400mA_3000mV", "TSL24026")
+    assert run == tmp_path / "TSL24026" / "20261216_1000_SDL_400mA_3000mV"
+    assert recorder.create_run_dir(tmp_path, "20261216_1000_SDL_400mA_3000mV", "TSL24026").name.endswith("_2")
+    (run / "x_partial.csv").write_text("x")
+    assert recorder.find_partial_files(tmp_path) == [run / "x_partial.csv"]
+    other = recorder.create_run_dir(tmp_path, "20261216_1001_SDL_400mA_3000mV", "")
+    assert other.parent.name == "型番なし"
+    recorder.remove_dir_if_empty(other, tmp_path)
+    assert not (tmp_path / "型番なし").exists()  # 空になった型番のフォルダも消す
+    (run / "x_partial.csv").unlink()
+    recorder.remove_dir_if_empty(run, tmp_path)
+    assert (tmp_path / "TSL24026").exists()  # ほかの出力（_2）が残っていれば型番のフォルダは消さない
+    assert recorder.create_run_dir(tmp_path, "plain").parent == tmp_path  # model を渡さなければ従来どおり
+
+
 def test_file_base_name_with_number():
     """番号はファイル名だけに _no<番号> として付ける（フォルダ名には入れない）。未入力なら付けない"""
     assert recorder.file_base_name("20261001_1430_SDL_400mA_3000mV_pa", "3") == "20261001_1430_SDL_400mA_3000mV_pa_no3"

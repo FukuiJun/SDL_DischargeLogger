@@ -271,7 +271,8 @@ def test_partial_has_rows_while_running(fake, tmp_path):
 
 
 def test_run_dir_per_discharge(fake, tmp_path):
-    """出力は保存先の中の <YYYYMMDD_HHMM>_SDL_… フォルダにまとめる（中のファイルも同じ名前）。同じ分に同じ条件で 2 回始めると _2"""
+    """出力は保存先の中の 型番のフォルダ / <YYYYMMDD_HHMM>_SDL_… フォルダにまとめる（中のファイルも同じ名前）。
+    同じ分に同じ条件で 2 回始めると _2"""
     dirs = []
     for _ in range(2):
         s = make_session(fake, tmp_path)
@@ -282,7 +283,7 @@ def test_run_dir_per_discharge(fake, tmp_path):
         result = s.wait(10)
         assert result.csv_path.parent == s.run_dir and result.png_path.parent == s.run_dir
         assert s.run_dir.name == s.base_name
-    assert all(d.parent == tmp_path for d in dirs)
+    assert all(d.parent == tmp_path / "NCR18650B" for d in dirs)  # 型番ごとのフォルダ
     assert dirs[0].name.endswith("_SDL_1000mA_3000mV_pa")
     if dirs[0].name[:13] == dirs[1].name[:13]:
         assert dirs[1].name == dirs[0].name + "_2"

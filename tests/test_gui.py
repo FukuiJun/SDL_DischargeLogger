@@ -189,8 +189,8 @@ def test_discharge_auto_stop_saves(make_app, fake, dialogs, tmp_path):
     app.note_text.insert("1.0", "最初")
     start(app)
     assert app.load_label["text"] == "LOAD ON" and app.state_label["text"] == "● 放電中"
-    run_dir = app.session.run_dir  # 保存先の中の出力フォルダ（中のファイルと同じ名前）
-    assert run_dir.parent == tmp_path and run_dir.name == app.session.base_name
+    run_dir = app.session.run_dir  # 保存先の中の型番のフォルダの中の出力フォルダ（中のファイルと同じ名前）
+    assert run_dir.parent == tmp_path / "NCR18650B" and run_dir.name == app.session.base_name
     assert run_dir.name.endswith("_SDL_400mA_3500mV_ma")
     assert app._plan_full == f"保存予定: {app.session.base_name}.csv"
     assert app.message_var.get().endswith("放電開始（0.400 A / 終止 3.500 V / Von 3.400 V）")
