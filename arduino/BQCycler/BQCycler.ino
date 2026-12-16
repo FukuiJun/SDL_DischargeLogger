@@ -11,7 +11,7 @@
 //   プルアップの 3.3V と Arduino の電源は BQ51013B の出力から取らないこと（止めると電源が落ちて給電が再開する）
 //
 // 命令（PC → Arduino、改行は LF。応答も 1 行）:
-//   *IDN?    → BQCYCLER,1.10
+//   *IDN?    → BQCYCLER,1.11
 //   CHG ON   → OK      給電を許可
 //   CHG OFF  → OK      給電を停止
 //   CHG?     → ON / OFF
@@ -24,6 +24,10 @@
 //              終止電圧 mV・Taper Rate 0.1h）と、ロック中か・電源の入り直しで初期値に戻っているか（ITPOR）
 //   CFG <DC>,<DE>,<TV>,<TR>[,<CHEM>[,<TAPV>,<VCHG>]] → OK / ERR CFG <段階>   BQ27426 に設定を書く（1〜5 秒かかる）。
 //              CHEM はケミストリプロファイルの Chem ID（3230 = 4.35 V（初期値）・1202 = 4.2 V・3142 = 4.4 V）
+//   LRN?     → LRN QMAX=<Qmax Cell 0>,US=<Update Status の 16 進>,RA=<Ra0>/<Ra1>/…/<Ra14>   BQ27426 が学習した値
+//              （State サブクラス 82 の Qmax Cell 0・Update Status、R_a RAM サブクラス 89 の Ra テーブル 15 点）。1.11 から
+//   LRN <QMAX>,<US の 16 進>,<Ra0>/…/<Ra14> → OK / ERR LRN <段階>   学習した値を書き戻す（電源が切れて初期値に戻ったとき）。
+//              段階は CFG と同じ（UNSEAL・CFGUPDATE・READ・WRITE・CHECKSUM・VERIFY・SOFTRESET・RANGE・FORMAT）
 //   STAT?    → RETRY=<回数>,RST=<回数>,POR=<結果>   読み直した回数・BQ27426 のリセットを見た回数（起動してから）・
 //              ITPOR を最後に消そうとした結果（OK / ERR_… / -）
 //   READ? の末尾に ,RST=<回数>,FLG=<Flags の 16 進>（BQ27426 のリセットの確認用。下の「リセットの検出」）
@@ -60,6 +64,7 @@ const uint8_t CMD_SOH = 0x20;          // 下位バイト: SOH [%]、上位バ�
 
 bool chargeOn = false;
 String line;
+const unsigned int LINE_MAX = 160;  // 1 行の長さの上限（LRN の書き込みは 100 文字ほどになる）
 
 void setCharge(bool on) {
   chargeOn = on;
@@ -615,6 +620,90 @@ void writeConfig(const String &args) {
   }
 }
 
+// ---- 学習した値（LRN? / LRN）----
+// Qmax Cell 0（State の 0〜1）・Update Status（State の 2）・Ra テーブル（R_a RAM サブクラス 89 の 0〜29、15 点）。
+// どれも BQ27426 の RAM にあり、電源が切れると初期値に戻る。PC に保存しておき、初期値に戻ったら書き戻す
+const uint8_t SUBCLASS_RA = 89;
+const uint8_t OFF_QMAX = 0;
+const uint8_t OFF_US = 2;
+const uint8_t RA_POINTS = 15;
+
+void replyLearned() {
+  bool sealed = false;
+  const char *err = unsealIfNeeded(sealed);
+  uint8_t st[32], ra[32];
+  if (!err && (!readBlock(SUBCLASS_STATE, st) || !readBlock(SUBCLASS_RA, ra))) err = "READ";
+  if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
+  if (err) { Serial.print("ERR LRN "); Serial.println(err); return; }
+  Serial.print("LRN QMAX="); Serial.print(be16(st, OFF_QMAX));
+  Serial.print(",US="); Serial.print(st[OFF_US], HEX);
+  Serial.print(",RA=");
+  for (uint8_t k = 0; k < RA_POINTS; k++) {
+    if (k) Serial.print('/');
+    Serial.print(be16(ra, 2 * k));
+  }
+  Serial.println();
+}
+
+// 設定モードの中で、サブクラスのブロック 0 の start から n バイトを書き、チェックサムを書いて読み戻す
+const char *writeBlockBytes(uint8_t subclass, uint8_t start, const uint8_t *bytes, uint8_t n) {
+  uint8_t buf[32];
+  if (!readBlock(subclass, buf)) return "READ";
+  for (uint8_t i = 0; i < n; i++) {
+    buf[start + i] = bytes[i];
+    if (!writeByte(CMD_BLOCK_DATA + start + i, bytes[i])) return "WRITE";
+  }
+  uint8_t sum = 0;
+  for (uint8_t i = 0; i < 32; i++) sum += buf[i];
+  if (!writeByte(CMD_BLOCK_SUM, 255 - sum)) return "CHECKSUM";
+  delay(10);
+  uint8_t back[32];
+  if (!readBlock(subclass, back)) return "VERIFY";
+  for (uint8_t i = 0; i < n; i++) {
+    if (back[start + i] != bytes[i]) return "VERIFY";
+  }
+  return nullptr;
+}
+
+// LRN <QMAX>,<US>,<Ra0>/…/<Ra14>
+void writeLearned(const String &args) {
+  int c1 = args.indexOf(','), c2 = args.indexOf(',', c1 + 1);
+  if (c1 < 0 || c2 < 0) { Serial.println("ERR LRN FORMAT"); return; }
+  long qmax = args.substring(0, c1).toInt();
+  long us = strtol(args.substring(c1 + 1, c2).c_str(), nullptr, 16);
+  uint16_t ra[RA_POINTS];
+  String rest = args.substring(c2 + 1);
+  uint8_t count = 0;
+  while (rest.length() > 0 && count < RA_POINTS) {
+    int s = rest.indexOf('/');
+    String part = s < 0 ? rest : rest.substring(0, s);
+    long v = part.toInt();
+    if (part.length() == 0 || v < 0 || v > 32767) { Serial.println("ERR LRN RANGE"); return; }
+    ra[count++] = (uint16_t)v;
+    rest = s < 0 ? String("") : rest.substring(s + 1);
+  }
+  if (count != RA_POINTS || rest.length() > 0) { Serial.println("ERR LRN FORMAT"); return; }
+  if (qmax < 1 || qmax > 32767 || us < 0 || us > 0xFF) { Serial.println("ERR LRN RANGE"); return; }
+  bool sealed = false;
+  const char *err = unsealIfNeeded(sealed);
+  if (!err && (!writeWord(CMD_CONTROL, CTRL_SET_CFGUPDATE) || !waitFlag(FLAG_CFGUPMODE, true, 1500))) err = "CFGUPDATE";
+  if (!err) {
+    const uint8_t st[3] = {(uint8_t)(qmax >> 8), (uint8_t)(qmax & 0xFF), (uint8_t)us};
+    err = writeBlockBytes(SUBCLASS_STATE, OFF_QMAX, st, 3);
+  }
+  if (!err) {
+    uint8_t bytes[2 * RA_POINTS];
+    for (uint8_t k = 0; k < RA_POINTS; k++) put16(bytes, 2 * k, ra[k]);
+    err = writeBlockBytes(SUBCLASS_RA, 0, bytes, 2 * RA_POINTS);
+  }
+  // 設定モードのままにしない（ロック解除に失敗したときは入っていないが、送っても害はない）
+  if (!writeWord(CMD_CONTROL, CTRL_SOFT_RESET) || !waitFlag(FLAG_CFGUPMODE, false, 1500)) {
+    if (!err) err = "SOFTRESET";
+  }
+  if (sealed) writeWord(CMD_CONTROL, CTRL_SEALED);
+  if (err) { Serial.print("ERR LRN "); Serial.println(err); } else { Serial.println("OK"); }
+}
+
 bool needClear = false;  // ITPOR を消す（READ? の応答を返したあとで行う。PC を待たせないため）
 
 // READ? のたびに呼ぶ。ITPOR が立っていたら数え、消す予約をする
@@ -686,7 +775,7 @@ void handle(String cmd) {
   cmd.trim();
   cmd.toUpperCase();
   if (cmd == "*IDN?") {
-    Serial.println("BQCYCLER,1.10");
+    Serial.println("BQCYCLER,1.11");
   } else if (cmd == "CHG ON") {
     setCharge(true);
     Serial.println("OK");
@@ -703,6 +792,10 @@ void handle(String cmd) {
     replyConfig();
   } else if (cmd.startsWith("CFG ")) {
     writeConfig(cmd.substring(4));
+  } else if (cmd == "LRN?") {
+    replyLearned();
+  } else if (cmd.startsWith("LRN ")) {
+    writeLearned(cmd.substring(4));
   } else if (cmd == "STAT?") {
     Serial.print("RETRY="); Serial.print(retryCount);
     Serial.print(",RST="); Serial.print(resetCount);
@@ -725,7 +818,7 @@ void loop() {
     if (c == '\n') {
       handle(line);
       line = "";
-    } else if (c != '\r' && line.length() < 64) {
+    } else if (c != '\r' && line.length() < LINE_MAX) {
       line += c;
     }
   }

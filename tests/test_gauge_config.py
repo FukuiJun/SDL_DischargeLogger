@@ -144,3 +144,133 @@ def test_cycle_gui_gauge_config_dialog(ard, monkeypatch):
         assert pump(lambda: app.gauge_cfg is None and app.gauge_cfg_btn.enabled)
     finally:
         root.destroy()
+
+
+# ---- 学習値（Qmax・Update Status・Ra テーブル）の保存と書き戻し ----
+RA = (110, 108, 101, 112, 75, 61, 64, 66, 55, 49, 62, 73, 150, 230, 360)
+
+
+def test_parse_learned_and_command():
+    lr = ac.parse_learned("LRN QMAX=1050,US=3,RA=" + "/".join(map(str, RA)))
+    assert (lr.qmax, lr.update_status, lr.ra) == (1050, 3, RA)
+    assert lr.command() == "LRN 1050,3," + "/".join(map(str, RA))
+    with pytest.raises(ac.ArduinoUnsupported):
+        ac.parse_learned("ERR UNKNOWN")
+    with pytest.raises(ArduinoError, match="ロックを解除"):
+        ac.parse_learned("ERR LRN UNSEAL")
+    with pytest.raises(ArduinoError):
+        ac.parse_learned("LRN QMAX=1050,US=3,RA=1/2/3")  # 15 点ない
+    with pytest.raises(ArduinoError):
+        ac.LearnedData(0, 0, RA).validate()
+
+
+def test_learned_read_write_roundtrip(ard, client):
+    lr = client.read_learned()
+    assert lr.qmax == 1000 and len(lr.ra) == 15
+    back = client.write_learned(ac.LearnedData(1050, 0x03, RA))
+    assert back == ac.LearnedData(1050, 0x03, RA) and ard.learned["QMAX"] == 1050 and not ard.itpor
+    ard.learn_supported = False
+    with pytest.raises(ac.ArduinoUnsupported):
+        client.read_learned()
+
+
+def _cfg(**kw):
+    base = dict(design_capacity=1100, design_energy=4070, terminate_voltage=3400, taper_rate=69, sealed=True,
+                itpor=False, chem="1202", taper_voltage=4000, charge_term_voltage=4100)
+    base.update(kw)
+    return ac.GaugeConfig(**base)
+
+
+def test_learned_store(tmp_path):
+    import learned_store
+
+    store = learned_store.LearnedStore(tmp_path / "lrn")
+    assert store.latest("TSL24026") is None
+    lr = ac.LearnedData(1050, 3, RA)
+    e = store.add("TSL24026", "3", _cfg(), lr, learned_store.SOURCE_CYCLE)
+    assert e is not None and store.add("TSL24026", "3", _cfg(), lr, learned_store.SOURCE_CYCLE) is None  # 同じなら保存しない
+    store.add("TSL24026", "3", _cfg(), ac.LearnedData(1040, 3, RA), learned_store.SOURCE_MANUAL)
+    entries = store.entries("TSL24026")
+    assert [x.learned.qmax for x in entries] == [1050, 1040] and entries[-1].source == "手動"
+    assert entries[-1].config["dc"] == 1100 and entries[-1].config["chem"] == "1202"
+    assert store.latest("other") is None  # 型番ごと
+    assert learned_store.file_stem('a/b:c*') == "a_b_c_" and learned_store.file_stem("  ") == "_型番なし"
+    for k in range(learned_store.MAX_ENTRIES + 5):
+        store.add("X", "", _cfg(), ac.LearnedData(500 + k, 1, RA), learned_store.SOURCE_CYCLE)
+    assert len(store.entries("X")) == learned_store.MAX_ENTRIES
+    store.path_for("broken").write_text("{", encoding="utf-8")
+    assert store.entries("broken") == []
+
+
+def test_learned_restore(ard, client, tmp_path):
+    """書き戻しは 設定 → 学習値 の順（ケミストリの切り替えで学習値が初期値に戻るため）"""
+    import learned_store
+
+    store = learned_store.LearnedStore(tmp_path)
+    entry = store.add("TSL24026", "3", _cfg(), ac.LearnedData(1050, 3, RA), learned_store.SOURCE_CYCLE)
+    ard.power_cycle_gauge()
+    cfg, lr = learned_store.restore(client, entry)
+    assert lr == entry.learned and ard.learned["QMAX"] == 1050
+    assert ard.config == {"DC": 1100, "DE": 4070, "TV": 3400, "TR": 69} and ard.chem == "1202"
+    assert ard.chem_data == {"TAPV": 4000, "VCHG": 4100} and not cfg.itpor
+    cmds = [c.split(" ")[0] for c in ard.commands if c.startswith(("CFG ", "LRN "))]
+    assert cmds == ["CFG", "LRN"]
+
+
+@pytest.mark.skipif(not _has_display(), reason="ディスプレイが無いためスキップ")
+def test_gauge_config_dialog_learned(ard, monkeypatch, tmp_path):
+    """［学習値を保存］で型番ごとに保存し、初期値に戻ったら［保存した値を書き戻す］で戻せる"""
+    import gauge_config_dialog
+    import learned_store
+    import queue
+
+    monkeypatch.setattr(gauge_config_dialog.messagebox, "askyesno", lambda *a, **k: True)
+    root = tk.Tk()
+    q = queue.Queue()
+    client = ArduinoClient(ard.url, boot_wait=0)
+    client.connect()
+    store = learned_store.LearnedStore(tmp_path)
+    written = []
+
+    def pump(cond, timeout=15.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            root.update()
+            while not q.empty():
+                func, args = q.get()
+                func(*args)
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    try:
+        ard.itpor = False
+        ard.learned = {"QMAX": 1050, "US": 3, "RA": list(RA)}
+        d = gauge_config_dialog.GaugeConfigDialog(root, fonts_for(root), q, client, written.append, lambda: None,
+                                                  store=store, model="TSL24026", number="3")
+        assert pump(lambda: d.config is not None and not d.busy)
+        assert "Qmax 1050" in d.learn_label["text"] and "まだありません" in d.learn_label["text"]
+        assert not d.restore_btn.enabled
+        d.save_btn.invoke()
+        assert pump(lambda: not d.busy and store.latest("TSL24026") is not None)
+        assert d.restore_btn.enabled and "保存しました" in d.summary["text"]
+        ard.power_cycle_gauge()  # 電池を外した
+        d.read_btn.invoke()
+        assert pump(lambda: not d.busy and d.config.itpor)
+        assert "書き戻す" in d.state_label["text"]
+        d.save_btn.invoke()  # 初期値に戻っているときは保存しない
+        assert pump(lambda: not d.busy)
+        assert "保存しません" in d.summary["text"] and len(store.entries("TSL24026")) == 1
+        d.restore_btn.invoke()
+        assert pump(lambda: not d.busy and d.learned is not None and d.learned.qmax == 1050)
+        assert ard.learned["QMAX"] == 1050 and ard.config["DC"] == 1340 and not ard.itpor
+        assert "読み戻して確かめました" in d.summary["text"] and "書き戻しました" in written[-1]
+    finally:
+        client.close()
+        root.destroy()
+
+
+def fonts_for(root):
+    from theme import Fonts
+    return Fonts(root)

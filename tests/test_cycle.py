@@ -117,7 +117,7 @@ def test_cycle_run_charge_discharge_and_final_charge(bench, tmp_path):
     rows = read_csv(r.csv_path)
     d = {row[0]: row[1:] for row in rows if row}
     assert d["終了理由"] == ["完了"] and d["サイクル数"] == ["2"] and d["最後に充電"] == ["する"]
-    assert d["Arduino"] == ["BQCYCLER,1.10"] and d["備考"] == ["メモ"]
+    assert d["Arduino"] == ["BQCYCLER,1.11"] and d["備考"] == ["メモ"]
     assert "メーカー" not in d and "満充電電圧[V]" not in d  # SDL_CycleLogger では選ばない
     i = rows.index(["サイクル結果"])
     assert rows[i + 1][:3] == ["サイクル", "充電時間[s]", "充電完了"]
@@ -854,3 +854,61 @@ def test_cycle_gui_capacity_window(cycle_app, bench):
     assert w.labels["soh"][0]["text"] == "97"
     w.close()
     assert app.capacity is None
+
+
+def test_cycle_saves_learned_values(bench, tmp_path):
+    """試験中、充電・放電・休止の区切りで BQ27426 の学習値を型番ごとに保存する（同じ値なら保存しない）"""
+    import learned_store
+
+    fake, ard = bench
+    ard.itpor = False
+    store = learned_store.LearnedStore(tmp_path / "lrn")
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False, rest_s=0.3), learned=store)
+    s.start()
+    end = time.monotonic() + 30
+    while s.phase != "放電" and time.monotonic() < end:
+        time.sleep(0.02)
+    ard.learned = {**ard.learned, "QMAX": 2950, "US": 3}  # 学習が進んだ
+    r = s.wait(60)
+    assert r.end_reason == "完了"
+    entries = store.entries("NCR18650B")
+    assert [e.learned.qmax for e in entries] == [1000, 2950]
+    assert entries[-1].number == "7" and entries[-1].source == "サイクル" and entries[-1].config["dc"] == 1340
+    assert s.learned_saved == 2
+
+
+def test_cycle_does_not_save_reset_gauge(bench, tmp_path):
+    """BQ27426 が初期値に戻っている（ITPOR）ときは保存せず、書き戻すよう知らせる"""
+    import learned_store
+
+    fake, ard = bench
+    ard.itpor = True
+    store = learned_store.LearnedStore(tmp_path / "lrn")
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False), learned=store)
+    s.start()
+    r = s.wait(60)
+    assert r.end_reason == "完了" and store.entries("NCR18650B") == []
+    statuses = []
+    while not s.events.empty():
+        kind, payload = s.events.get()
+        if kind == "status":
+            statuses.append(payload)
+    assert sum("初期値に戻っています" in t for t in statuses) == 1  # 1 回だけ知らせる
+
+
+def test_cycle_learned_old_sketch(bench, tmp_path):
+    """学習値に対応していないスケッチでも試験はふつうに進む（保存しない）"""
+    import learned_store
+
+    fake, ard = bench
+    ard.itpor = False
+    ard.learn_supported = False
+    store = learned_store.LearnedStore(tmp_path / "lrn")
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False), learned=store)
+    s.start()
+    r = s.wait(60)
+    assert r.end_reason == "完了" and store.entries("NCR18650B") == []
+    assert sum(c == "LRN?" for c in ard.commands) == 1  # 1 回で諦める

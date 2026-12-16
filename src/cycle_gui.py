@@ -23,6 +23,7 @@ import cycle_plotting
 import cycle_settings
 import display
 import gui
+import learned_store
 import notify
 import power
 import recorder
@@ -179,6 +180,7 @@ class CycleApp:
         self.wiring: WiringDialog | None = None   # 開いている配線チェックの画面
         self.capacity: CapacityWindow | None = None  # 開いている容量・SOC のサブウィンドウ
         self.gauge_cfg: GaugeConfigDialog | None = None  # 開いている BQ27426 設定の画面
+        self.learned_store = learned_store.default_store()  # BQ27426 の学習値の保存先（型番ごと）
 
         root.title(APP_TITLE)
         root.configure(bg=C["chassis"])
@@ -909,7 +911,9 @@ class CycleApp:
             return
         self._stop_monitor()
         self.gauge_cfg = GaugeConfigDialog(self.root, self.fonts, self.ui_queue, self.arduino,
-                                           lambda text: self.message(text), self._on_gauge_config_closed)
+                                           lambda text: self.message(text), self._on_gauge_config_closed,
+                                           store=self.learned_store, model=self.model_var.get().strip(),
+                                           number=self.number_var.get().strip())
         self._refresh()
 
     def _on_gauge_config_closed(self) -> None:
@@ -977,7 +981,8 @@ class CycleApp:
         self._remember_settings()
         cycle_settings.save(self.settings)
         self._stop_monitor()
-        session = CycleSession(self.sdl, self.arduino, Path(self.folder_var.get()), cond, note=self.note())
+        session = CycleSession(self.sdl, self.arduino, Path(self.folder_var.get()), cond, note=self.note(),
+                               learned=self.learned_store)
         self.session = session
         self.result = None
         self._set_values(**dict.fromkeys(self.values))
@@ -1310,6 +1315,9 @@ class CycleApp:
                     self._on_phase(payload)
                 elif kind == "status":
                     self.message(payload, "warn")
+                elif kind == "learned":
+                    self.message(f"BQ27426 の学習値を保存しました（型番 {payload.model or 'なし'}・Qmax {payload.learned.qmax}・"
+                                 f"Update Status 0x{payload.learned.update_status:02X}）")
                 elif kind == "finished":
                     self._on_finished(payload)
         finally:

@@ -18,7 +18,9 @@ import time
 
 from fake_sdl import FakeSDL, ocv
 
-IDN = "BQCYCLER,1.10"
+IDN = "BQCYCLER,1.11"
+# BQ27426 の学習値（LRN?・LRN）の初期値（模擬。実機の初期値とは限らない）
+DEFAULT_LEARNED = {"QMAX": 1000, "US": 0x00, "RA": [102, 102, 99, 107, 72, 59, 62, 63, 53, 47, 60, 70, 140, 222, 344]}
 
 
 class FakeArduino:
@@ -52,6 +54,8 @@ class FakeArduino:
         self.chem = "3230"            # ケミストリプロファイルの Chem ID（初期値 4.35 V 用）
         self.chem_data = {"TAPV": 4100, "VCHG": 4190}  # Chem Data の Taper Voltage・V at Chg Term [mV]
         self.config_error = ""        # "UNSEAL" などにすると CFG がその段階で失敗する
+        self.learned = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_LEARNED.items()}
+        self.learn_supported = True   # False にすると LRN? に ERR UNKNOWN（スケッチ 1.10 以前の模擬）
         self.silent = False
         self.commands: list[str] = []
         self._lock = threading.Lock()
@@ -113,6 +117,8 @@ class FakeArduino:
             f |= 0x0200
         if current_ma < 0:
             f |= 0x0001
+        if self.itpor:
+            f |= 0x0020
         return f
 
     # ---- 命令 ----
@@ -143,7 +149,32 @@ class FakeArduino:
                     f"TAPV={self.chem_data['TAPV']},VCHG={self.chem_data['VCHG']},CHEM={self.chem},ITPOR={int(self.itpor)}")
         if cmd.startswith("CFG "):
             return self._write_config(cmd[4:])
+        if cmd == "LRN?" and self.learn_supported:
+            if not self.gauge_ok:
+                return "ERR LRN STATUS"
+            lr = self.learned
+            return f"LRN QMAX={lr['QMAX']},US={lr['US']:X},RA=" + "/".join(str(v) for v in lr["RA"])
+        if cmd.startswith("LRN ") and self.learn_supported:
+            return self._write_learned(cmd[4:])
         return "ERR UNKNOWN"
+
+    def _write_learned(self, args: str) -> str:
+        try:
+            q, us, ra = args.split(",")
+            qmax, status, values = int(q), int(us, 16), [int(v) for v in ra.split("/")]
+        except ValueError:
+            return "ERR LRN FORMAT"
+        if len(values) != 15:
+            return "ERR LRN FORMAT"
+        if not (1 <= qmax <= 32767 and 0 <= status <= 0xFF and all(0 <= v <= 32767 for v in values)):
+            return "ERR LRN RANGE"
+        if not self.gauge_ok:
+            return "ERR LRN STATUS"
+        if self.config_error:
+            return f"ERR LRN {self.config_error}"
+        self.learned = {"QMAX": qmax, "US": status, "RA": values}
+        self.itpor = False  # 設定モードを抜けるソフトリセットで ITPOR は 0 になる
+        return "OK"
 
     def _write_config(self, args: str) -> str:
         parts = args.split(",")
@@ -182,6 +213,7 @@ class FakeArduino:
         self.config = {"DC": 1340, "DE": 4960, "TV": 3200, "TR": 100}
         self.chem = "3230"
         self.chem_data = {"TAPV": 4100, "VCHG": 4190}
+        self.learned = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_LEARNED.items()}
         self.itpor = True
 
     # ---- サーバ ----

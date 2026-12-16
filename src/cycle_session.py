@@ -25,7 +25,8 @@ from pathlib import Path
 import cycle_plotting
 import recorder
 from anomaly import AnomalyDetector, AnomalyLimits
-from arduino_client import ArduinoClient, ArduinoError, GaugeError, GaugeReading
+import learned_store
+from arduino_client import ArduinoClient, ArduinoError, ArduinoUnsupported, GaugeError, GaugeReading
 from recorder import CSV_ENCODING, CSV_NEWLINE, Integrator, PartialWriter, _csv_line
 from sdl_client import SDLClient, SDLConnectionError, SDLError, SDLResponseError
 
@@ -181,8 +182,14 @@ def run_name(start: datetime, cond: CycleConditions) -> str:
 class CycleSession:
     def __init__(self, sdl: SDLClient, arduino: ArduinoClient, folder: Path, conditions: CycleConditions, *,
                  note: str = "", reconnect_attempts: int = RECONNECT_ATTEMPTS,
-                 reconnect_interval: float = RECONNECT_INTERVAL, anomaly_limits: AnomalyLimits | None = None):
+                 reconnect_interval: float = RECONNECT_INTERVAL, anomaly_limits: AnomalyLimits | None = None,
+                 learned: learned_store.LearnedStore | None = None):
+        """learned: BQ27426 の学習値の保存先（充電・放電・休止の区切りと試験の終わりに読んで保存する。None なら保存しない）"""
         self.sdl = sdl
+        self.learned = learned
+        self._learn_off = False      # スケッチが学習値に対応していない（1.10 以前）。試験中はもう読まない
+        self._itpor_warned = False   # BQ27426 が初期値に戻っていることを知らせた
+        self.learned_saved = 0       # この試験で学習値を保存した回数
         self.arduino = arduino
         self.folder = Path(folder)
         self.cond = conditions
@@ -380,6 +387,7 @@ class CycleSession:
     def _after(self, ended: str) -> bool:
         """充電・放電を終えたあと：休止をはさんで次の区間へ。試験が終わったら False"""
         c = self.cond
+        self._save_learned()
         if ended == c.order[1]:
             self.cycle += 1
         nxt = PHASE_DISCHARGE if ended == PHASE_CHARGE else PHASE_CHARGE
@@ -456,8 +464,10 @@ class CycleSession:
                 self._finish(END_REASON_ANOMALY, error=anomaly)
                 return
             if self.phase == PHASE_REST:
-                if time.monotonic() - self.phase_start >= c.rest_s - 1e-6 and not self._begin(self._next_phase):
-                    return
+                if time.monotonic() - self.phase_start >= c.rest_s - 1e-6:
+                    self._save_learned()  # 休止のあとは学習が進んでいることがある（電圧が落ち着いたところで Qmax を更新）
+                    if not self._begin(self._next_phase):
+                        return
             elif self.phase == PHASE_CHARGE:
                 reason = self._charge_done(s)
                 if reason and not self._end_charge(reason):
@@ -466,6 +476,41 @@ class CycleSession:
                 self._below = self._below + 1 if s.voltage <= c.cutoff else 0
                 if self._below >= CUTOFF_CONSECUTIVE and not self._end_discharge():
                     return
+
+    def _save_learned(self) -> None:
+        """BQ27426 の学習値と設定を読んで保存する（型番ごと。前回と同じなら保存しない）。
+        BQ27426 が初期値に戻っている（ITPOR）ときは、保存してある値を初期値で上書きしないよう保存しない"""
+        if self.learned is None or self._learn_off:
+            return
+        try:
+            cfg = self.arduino.read_config()
+            if cfg.itpor:
+                log.warning("BQ27426 が初期値に戻っているため、学習値を保存しません")
+                self._warn_itpor()
+                return
+            data = self.arduino.read_learned()
+            entry = self.learned.add(self.cond.model, self.cond.number, cfg, data, learned_store.SOURCE_CYCLE)
+        except ArduinoUnsupported as e:
+            self._learn_off = True
+            log.info("学習値を保存しません: %s", e)
+            return
+        except ArduinoError as e:
+            log.warning("BQ27426 の学習値を読めません（保存は次の区切りで）: %s", e)
+            return
+        except OSError as e:
+            log.warning("BQ27426 の学習値を保存できません: %s", e)
+            self._status(f"BQ27426 の学習値を保存できません: {e}")
+            return
+        if entry is not None:
+            self.learned_saved += 1
+            self.events.put(("learned", entry))
+
+    def _warn_itpor(self) -> None:
+        if self._itpor_warned:
+            return
+        self._itpor_warned = True
+        log.warning("BQ27426 の設定・学習値が初期値に戻っています（ITPOR）")
+        self._status("BQ27426 の設定・学習値が初期値に戻っています。試験のあと［BQ27426 設定］で書き戻してください")
 
     def _note_gauge_resets(self, gauge: GaugeReading) -> None:
         """BQ27426 がリセットされた（電源の入り直し）ことを Arduino が数えていたら、ログとメッセージに残す"""
@@ -544,6 +589,10 @@ class CycleSession:
                 gauge = self.arduino.read_gauge()
                 self._gauge_invalid = 0
                 self._note_gauge_resets(gauge)
+                if gauge.itpor:
+                    self._warn_itpor()
+                elif gauge.itpor is False:
+                    self._itpor_warned = False
             except GaugeError as e:
                 gauge = None
                 self._gauge_invalid += 1
@@ -631,6 +680,8 @@ class CycleSession:
         charge_off_ok = self.arduino.charge_off_safely()
         if load_off_ok:
             self._restore_von()
+        if reason in (END_REASON_DONE, END_REASON_MANUAL):
+            self._save_learned()
         if self._writer is not None:
             self._writer.close()
         # 途中で止めた回の放電・充電も、そこまでの値を残す

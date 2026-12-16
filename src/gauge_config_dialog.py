@@ -1,6 +1,7 @@
 """BQ27426 の設定の画面（SDL_CycleLogger の［BQ27426 設定］で開く）
 
 BQ27426 の 設計容量・設計エネルギー・終止電圧・テーパー電流（Taper Rate）を読み、入力した値を書き込む。
+学習値（Qmax・Update Status・Ra テーブル）を型番ごとに保存し、BQ27426 が初期値に戻ったら書き戻す（スケッチ 1.11 以降）。
 書き込みは手動だけ（試験の開始時などに自動では書かない）。読み書きは Arduino（スケッチ 1.7 以降）経由で 1〜3 秒かかるので
 作業用のスレッドで行い、結果は ui_queue で受け取る。
 """
@@ -13,6 +14,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 import arduino_client as ac
+import learned_store
 from display import DASH
 from gui import BoxEntry, FlatButton, Segmented
 from theme import C, Fonts, px
@@ -87,10 +89,14 @@ def parse_inputs(texts: dict[str, str]) -> tuple[int, int, int, int]:
 class GaugeConfigDialog:
     """client: ArduinoClient。on_written(text) は書き込みが終わったら（メッセージ欄用）、on_closed() は閉じたら呼ぶ"""
 
-    def __init__(self, root: tk.Tk, fonts: Fonts, ui_queue, client, on_written, on_closed):
+    def __init__(self, root: tk.Tk, fonts: Fonts, ui_queue, client, on_written, on_closed, *,
+                 store: learned_store.LearnedStore | None = None, model: str = "", number: str = ""):
         self.root, self.fonts, self.ui_queue, self.client = root, fonts, ui_queue, client
         self.on_written, self.on_closed = on_written, on_closed
+        self.store, self.model, self.number = store, model, number
         self.config: ac.GaugeConfig | None = None
+        self.learned: ac.LearnedData | None = None   # BQ27426 の今の学習値（読めなければ None）
+        self.learn_supported = True
         self.busy = False
         f = fonts
         bg = C["panel"]
@@ -153,6 +159,21 @@ class GaugeConfigDialog:
                                     justify="left")
         self.state_label.pack(fill="x", pady=(px(8), 0))
 
+        # 学習値（型番ごとに保存・書き戻し）
+        learn = tk.Frame(body, bg="#ffffff", highlightthickness=1, highlightbackground=C["panel-border"])
+        learn.pack(fill="x", pady=(px(10), 0))
+        tk.Label(learn, text=f"学習値（Qmax・Ra テーブル）　型番: {model or 'なし'}", font=f.ui_px(13, True),
+                 bg="#ffffff", fg=C["text"], anchor="w").pack(fill="x", padx=px(12), pady=(px(8), 0))
+        self.learn_label = tk.Label(learn, text="", font=f.ui_px(12), bg="#ffffff", fg=C["text-sub"], anchor="w",
+                                    justify="left")
+        self.learn_label.pack(fill="x", padx=px(12), pady=(px(4), 0))
+        row = tk.Frame(learn, bg="#ffffff")
+        row.pack(fill="x", padx=px(12), pady=(px(6), px(10)))
+        self.save_btn = FlatButton(row, f, "学習値を保存", self.on_save_learned, height=30, size=12, padx=12)
+        self.save_btn.frame.pack(side="left")
+        self.restore_btn = FlatButton(row, f, "保存した値を書き戻す", self.on_restore, height=30, size=12, padx=12)
+        self.restore_btn.frame.pack(side="left", padx=(px(8), 0))
+
         foot = tk.Frame(body, bg=bg)
         foot.pack(fill="x", pady=(px(10), 0))
         self.summary = tk.Label(foot, text="", font=f.ui_px(13, True), bg=bg, fg=C["text-sub"], anchor="w",
@@ -178,6 +199,9 @@ class GaugeConfigDialog:
         self.busy = busy
         for b in (self.read_btn, self.write_btn, self.close_btn):
             b.set_enabled(not busy)
+        latest = self.store.latest(self.model) if self.store is not None else None
+        self.save_btn.set_enabled(not busy and self.store is not None and self.learn_supported)
+        self.restore_btn.set_enabled(not busy and latest is not None and self.learn_supported)
         volts_ok = self.config is not None and self.config.taper_voltage is not None
         for key, box in self.box_by_key.items():
             box.set_state("disabled" if busy or (key in VOLTAGE_KEYS and not volts_ok) else "normal")
@@ -216,7 +240,36 @@ class GaugeConfigDialog:
             lines.append("ケミストリは初期値（4.35 V 用）です。電池の最大充電電圧が 4.2 V 以下なら 4.2 V を選んでください")
         if cfg.itpor:
             lines.append("⚠ BQ27426 は電源の入り直しで初期値に戻っています（書き込むと ITPOR が消えます）")
+            if self.store is not None and self.store.latest(self.model) is not None:
+                lines.append("　 下の［保存した値を書き戻す］で、保存してある設定と学習値をまとめて戻せます")
         self.state_label.configure(text="\n".join(lines), fg=C["message-warn"] if cfg.itpor else C["text-sub"])
+
+    def _show_learned(self) -> None:
+        if not self.learn_supported:
+            now = "今の値: -（スケッチ 1.11 以降で読み書きできます）"
+        elif self.learned is None:
+            now = "今の値: -"
+        else:
+            lr = self.learned
+            now = f"今の値: Qmax {lr.qmax}・Update Status 0x{lr.update_status:02X}"
+        latest = self.store.latest(self.model) if self.store is not None else None
+        if latest is None:
+            saved = "保存した値: まだありません（試験中、充電・放電・休止の区切りで自動で保存します）"
+        else:
+            lr = latest.learned
+            saved = (f"保存した値: {latest.saved_at}（番号 {latest.number or 'なし'}・{latest.source}）"
+                     f" Qmax {lr.qmax}・Update Status 0x{lr.update_status:02X}")
+        self.learn_label.configure(text=f"{now}\n{saved}")
+        self.save_btn.set_enabled(not self.busy and self.store is not None and self.learn_supported)
+        self.restore_btn.set_enabled(not self.busy and latest is not None and self.learn_supported)
+
+    def _read_learned(self) -> ac.LearnedData | None:
+        """作業用のスレッドから呼ぶ。スケッチが対応していなければ None（learn_supported を False に）"""
+        try:
+            return self.client.read_learned()
+        except ac.ArduinoUnsupported:
+            self.learn_supported = False
+            return None
 
     # ---- 操作 ----
     def _run(self, func, on_ok) -> None:
@@ -250,14 +303,17 @@ class GaugeConfigDialog:
             return
         self._set_busy(True, "BQ27426 から読んでいます…")
 
-        def done(cfg: ac.GaugeConfig) -> None:
+        def done(value) -> None:
+            cfg, learned = value
             if not self._alive():
                 return
+            self.learned = learned
             self._set_busy(False)
             self._show_config(cfg, fill_inputs)
+            self._show_learned()
             self.summary.configure(text="読み込みました", fg=C["text-sub"])
 
-        self._run(self.client.read_config, done)
+        self._run(lambda: (self.client.read_config(), self._read_learned()), done)
 
     def on_write(self) -> None:
         if self.busy:
@@ -287,11 +343,14 @@ class GaugeConfigDialog:
             return
         self._set_busy(True, "BQ27426 に書き込んでいます…（数秒かかります）")
 
-        def done(cfg: ac.GaugeConfig) -> None:
+        def done(value) -> None:
+            cfg, learned = value
             if not self._alive():
                 return
+            self.learned = learned
             self._set_busy(False)
             self._show_config(cfg, fill_inputs=False)
+            self._show_learned()
             ok = ((cfg.design_capacity, cfg.design_energy, cfg.terminate_voltage, cfg.taper_rate) == (dc, de, tv, rate)
                   and (chem is None or cfg.chem == chem)
                   and (tapv is None or (cfg.taper_voltage, cfg.charge_term_voltage) == (tapv, vchg)))
@@ -302,7 +361,79 @@ class GaugeConfigDialog:
                             f"{f'・テーパー電圧 {tapv / 1000:.3f} V・充電終了電圧 {vchg / 1000:.3f} V' if tapv else ''}）"
                             if ok else msg)
 
-        self._run(lambda: self.client.write_config(dc, de, tv, rate, chem, tapv, vchg), done)
+        self._run(lambda: (self.client.write_config(dc, de, tv, rate, chem, tapv, vchg), self._read_learned()), done)
+
+    def on_save_learned(self) -> None:
+        """［学習値を保存］：今の学習値と設定を型番ごとのファイルに保存する（初期値に戻っているときは保存しない）"""
+        if self.busy or self.store is None:
+            return
+        self._set_busy(True, "学習値を読んでいます…")
+
+        def work():
+            cfg = self.client.read_config()
+            if cfg.itpor:
+                raise ac.ArduinoError("BQ27426 は初期値に戻っているため保存しません（保存してある値を初期値で上書きしないため）")
+            learned = self.client.read_learned()
+            try:
+                entry = self.store.add(self.model, self.number, cfg, learned, learned_store.SOURCE_MANUAL)
+            except OSError as e:
+                raise ac.ArduinoError(f"学習値を保存できません: {e}") from e
+            return cfg, learned, entry
+
+        def done(value) -> None:
+            cfg, learned, entry = value
+            if not self._alive():
+                return
+            self.learned = learned
+            self._set_busy(False)
+            self._show_config(cfg, fill_inputs=False)
+            self._show_learned()
+            self.summary.configure(text="保存しました" if entry else "前回保存した値と同じなので、保存しませんでした",
+                                   fg="#2e7d32" if entry else C["text-sub"])
+
+        self._run(work, done)
+
+    def on_restore(self) -> None:
+        """［保存した値を書き戻す］：型番の最後に保存した設定と学習値を BQ27426 に書く"""
+        if self.busy or self.store is None:
+            return
+        entry = self.store.latest(self.model)
+        if entry is None:
+            self.summary.configure(text="この型番の保存した学習値がありません", fg=C["danger"])
+            return
+        c, lr = entry.config, entry.learned
+        cfg_line = ""
+        if c.get("dc") is not None:
+            cfg_line = (f"設定: 設計容量 {c['dc']} mAh / 設計エネルギー {c['de']} mWh / 終止電圧 {c['tv'] / 1000:.3f} V / "
+                        f"Taper Rate {c['tr']}" + (f" / ケミストリ {chem_text(c['chem'])}" if c.get("chem") else "")
+                        + (f"\nテーパー電圧 {c['tapv'] / 1000:.3f} V / 充電終了電圧 {c['vchg'] / 1000:.3f} V"
+                           if c.get("tapv") is not None else "") + "\n")
+        warn = ""
+        if self.number and entry.number and self.number != entry.number:
+            warn = f"\n⚠ 保存したときの番号（{entry.number}）と今の番号（{self.number}）が違います。同じ電池か確かめてください\n"
+        text = (f"型番 {self.model or 'なし'} の保存した値を BQ27426 に書き戻します。\n\n"
+                f"保存した日時: {entry.saved_at}（番号 {entry.number or 'なし'}・{entry.source}）\n{cfg_line}"
+                f"学習値: Qmax {lr.qmax} / Update Status 0x{lr.update_status:02X} / Ra {'/'.join(map(str, lr.ra))}\n{warn}\n"
+                "学習値は電池 1 本ごとのものです。同じ電池のときだけ書き戻してください。書き戻しますか？")
+        if not messagebox.askyesno(TITLE, text, parent=self.win):
+            return
+        self._set_busy(True, "BQ27426 に書き戻しています…（数秒かかります）")
+
+        def done(value) -> None:
+            cfg, learned = value
+            if not self._alive():
+                return
+            self.learned = learned
+            self._set_busy(False)
+            self._show_config(cfg, fill_inputs=True)
+            self._show_learned()
+            ok = learned == entry.learned
+            msg = "書き戻しました（読み戻して確かめました）" if ok else "書き戻しましたが、読み戻した学習値が違います"
+            self.summary.configure(text=msg, fg="#2e7d32" if ok else C["danger"])
+            self.on_written(f"BQ27426 に保存した設定と学習値を書き戻しました（型番 {self.model or 'なし'}・{entry.saved_at} の値・"
+                            f"Qmax {lr.qmax}）" if ok else msg)
+
+        self._run(lambda: learned_store.restore(self.client, entry), done)
 
     def on_close(self) -> None:
         if self.busy:  # 書き込みの途中で閉じない（設定モードのままにしないため、終わるのを待つ）

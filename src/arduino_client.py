@@ -37,6 +37,10 @@ class ArduinoConnectionError(ArduinoError):
     """ポートを開けない・応答がない（再接続を試みる）"""
 
 
+class ArduinoUnsupported(ArduinoError):
+    """スケッチがその命令に対応していない（ERR UNKNOWN。古いスケッチ）"""
+
+
 class GaugeError(ArduinoError):
     """Arduino はつながっているが BQ27426 を読めない"""
 
@@ -59,9 +63,15 @@ class GaugeReading:
         """BQ27426 が満充電と判断している（Flags の FC）。Flags が無ければ None"""
         return None if self.flags is None else bool(self.flags & FLAG_FC)
 
+    @property
+    def itpor(self) -> bool | None:
+        """BQ27426 が電源の入り直しで初期値に戻っている（Flags の ITPOR）。Flags が無ければ None"""
+        return None if self.flags is None else bool(self.flags & FLAG_ITPOR)
+
 
 FLAG_FC = 0x0200    # Flags の FC：BQ27426 が満充電と判断した（充電の終わりを検出した）
 FLAG_DSG = 0x0001   # Flags の DSG：放電中
+FLAG_ITPOR = 0x0020  # Flags の ITPOR：電源の入り直しで設定・学習値が初期値に戻っている
 
 
 def _hex_or_none(text: str | None) -> int | None:
@@ -145,7 +155,7 @@ def taper_rate_for(design_capacity: float, taper_ma: float) -> int:
 
 def _config_error(reply: str) -> ArduinoError:
     if reply.upper() == "ERR UNKNOWN":
-        return ArduinoError("この Arduino のスケッチは BQ27426 の設定に対応していません。スケッチ 1.7 以降を書き込んでください")
+        return ArduinoUnsupported("この Arduino のスケッチは BQ27426 の設定に対応していません。スケッチ 1.7 以降を書き込んでください")
     if reply.upper().startswith("ERR CFG"):
         step = reply[7:].strip()
         return ArduinoError(f"{CONFIG_STEPS.get(step, 'BQ27426 の設定に失敗しました')}（{step}）")
@@ -168,6 +178,58 @@ def parse_config(text: str) -> GaugeConfig:
                            charge_term_voltage=int(d["VCHG"]) if "VCHG" in d else None)
     except (KeyError, ValueError) as e:
         raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
+
+
+RA_POINTS = 15                 # Ra テーブルの点の数（R_a RAM サブクラス 89）
+QMAX_RANGE = (1, 32767)        # Qmax Cell 0
+RA_RANGE = (0, 32767)
+
+
+@dataclass(frozen=True)
+class LearnedData:
+    """BQ27426 が学習した値（LRN? の応答。スケッチ 1.11 以降）。電源が切れると初期値に戻るので PC に保存して書き戻す"""
+    qmax: int                 # Qmax Cell 0（State サブクラス 82 のオフセット 0）
+    update_status: int        # Update Status（State のオフセット 2。学習の進み具合）
+    ra: tuple[int, ...]       # Ra テーブル 15 点（R_a RAM サブクラス 89）
+
+    def command(self) -> str:
+        """書き戻す命令（LRN <QMAX>,<US>,<Ra0>/…/<Ra14>）"""
+        return f"LRN {self.qmax},{self.update_status:X}," + "/".join(str(v) for v in self.ra)
+
+    def validate(self) -> None:
+        if len(self.ra) != RA_POINTS:
+            raise ArduinoError(f"Ra テーブルは {RA_POINTS} 点です（{len(self.ra)} 点）")
+        if not QMAX_RANGE[0] <= self.qmax <= QMAX_RANGE[1]:
+            raise ArduinoError(f"Qmax が範囲外です（{self.qmax}）")
+        if not 0 <= self.update_status <= 0xFF:
+            raise ArduinoError(f"Update Status が範囲外です（{self.update_status}）")
+        if any(not RA_RANGE[0] <= v <= RA_RANGE[1] for v in self.ra):
+            raise ArduinoError("Ra テーブルの値が範囲外です")
+
+
+def _learned_error(reply: str) -> ArduinoError:
+    if reply.upper() == "ERR UNKNOWN":
+        return ArduinoUnsupported("この Arduino のスケッチは学習値の読み書きに対応していません。スケッチ 1.11 以降を書き込んでください")
+    if reply.upper().startswith("ERR LRN"):
+        step = reply[7:].strip()
+        return ArduinoError(f"{CONFIG_STEPS.get(step, '学習値の読み書きに失敗しました').replace('設定', '学習値')}（{step}）")
+    return ArduinoError(f"Arduino の応答が不正です: {reply!r}")
+
+
+def parse_learned(text: str) -> LearnedData:
+    """'LRN QMAX=1050,US=3,RA=102/98/…' を LearnedData にする"""
+    t = text.strip()
+    if not t.upper().startswith("LRN "):
+        raise _learned_error(t)
+    try:
+        d = dict(part.split("=", 1) for part in t[4:].split(","))
+        ra = tuple(int(v) for v in d["RA"].split("/"))
+        data = LearnedData(qmax=int(d["QMAX"]), update_status=int(d["US"], 16), ra=ra)
+    except (KeyError, ValueError) as e:
+        raise ArduinoError(f"Arduino の応答が不正です: {text!r}") from e
+    if len(data.ra) != RA_POINTS:
+        raise ArduinoError(f"Arduino の応答が不正です（Ra テーブルが {len(data.ra)} 点）: {text!r}")
+    return data
 
 
 def list_ports() -> list[str]:
@@ -312,6 +374,20 @@ class ArduinoClient:
                  "Chem ID %s・Taper Voltage %s・V at Chg Term %s", design_capacity, design_energy, terminate_voltage,
                  taper_rate, chem or "（変えない）", taper_voltage or "（変えない）", charge_term_voltage or "（変えない）")
         return self.read_config()
+
+    def read_learned(self) -> LearnedData:
+        """BQ27426 が学習した値（Qmax・Update Status・Ra テーブル）を読む（スケッチ 1.11 以降）"""
+        return parse_learned(self.query("LRN?", timeout=CONFIG_TIMEOUT))
+
+    def write_learned(self, data: LearnedData) -> LearnedData:
+        """学習した値を書き戻し、読み戻した値を返す（スケッチ 1.11 以降）"""
+        data.validate()
+        reply = self.query(data.command(), timeout=CONFIG_TIMEOUT)
+        if reply != "OK":
+            raise _learned_error(reply)
+        log.info("BQ27426 に学習値を書き戻しました: Qmax %d・Update Status 0x%02X・Ra %s",
+                 data.qmax, data.update_status, "/".join(map(str, data.ra)))
+        return self.read_learned()
 
     def charge_off_safely(self) -> bool:
         """給電を止める（止められなかったら False。ログに残す）"""
