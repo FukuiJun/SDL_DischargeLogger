@@ -912,3 +912,25 @@ def test_cycle_learned_old_sketch(bench, tmp_path):
     r = s.wait(60)
     assert r.end_reason == "完了" and store.entries("NCR18650B") == []
     assert sum(c == "LRN?" for c in ard.commands) == 1  # 1 回で諦める
+
+
+def test_title_lines_short(tmp_path):
+    """画像タイトルは 型番・放電条件・サイクル数 と 放電容量・終了理由 だけ（充電条件や休止は出さない）"""
+    from cycle_session import CycleRecord, CycleResult
+    s = CycleSession(None, None, tmp_path, cond(cycles=3, current=0.4, cutoff=3.4, model="Pa01"))
+    s.records = [CycleRecord(1, discharge_mah=956.8)]
+    s.result = CycleResult("手動停止")
+    assert s.title_lines("base") == ["base", "Pa01 / 放電 0.400 A → 3.400 V / 3 サイクル",
+                                     "放電容量: 956.8 mAh / 終了理由: 手動停止"]
+    s.records = [CycleRecord(i, discharge_mah=1000.0 - i) for i in range(1, 9)]
+    assert s.title_lines("base")[2] == "放電容量（8 回）: 最初 999.0 / 最後 992.0 mAh / 終了理由: 手動停止"
+
+
+def test_png_title_shrinks_to_fit(tmp_path):
+    """長いタイトルは文字を小さくして画像の幅に収める"""
+    long = "長い名前" * 24
+    fig = cycle_plotting.render_png(tmp_path / "c.png", [0, 1, 2], [4.0, 3.9, 3.8], [4.0, 3.9, 3.8],
+                                    [-400, -400, -400], 3.0, 0.4, [long])
+    title = fig._suptitle
+    assert title.get_fontsize() < 15
+    assert title.get_window_extent(fig.canvas.get_renderer()).width <= fig.bbox.width

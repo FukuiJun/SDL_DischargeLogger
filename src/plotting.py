@@ -313,6 +313,17 @@ class LcdPlot:
 
 
 # ---- PNG（白背景スタイル） ----
+def _fit_width(fig, text, ratio: float, min_size: float = 9.0) -> None:
+    """文字が図の幅（ratio 倍）からはみ出すときだけ文字を小さくする"""
+    renderer = fig.canvas.get_renderer()
+    limit = fig.bbox.width * ratio
+    size = text.get_fontsize()
+    while size > min_size and text.get_window_extent(renderer).width > limit:
+        size -= 0.5
+        text.set_fontsize(size)
+
+
+
 def png_title_lines(base: str | None, model: str, current: float | None, cutoff: float | None,
                     mah: float | None = None, wh: float | None = None, reason: str | None = None, *,
                     pre_voltage: float | None = None, post_voltage: float | None = None,
@@ -387,7 +398,8 @@ def render_png(path: Path, elapsed: Sequence[float], voltage: Sequence[float], c
     xlabel = "経過時間 [分:秒]" if uses_seconds(ax_i._sdl_step) else "経過時間 [h:mm]"
     ax_i.set_xlabel(xlabel, color=C["png-text"], fontsize=13)
     n = len(title_lines)
-    fig.suptitle("\n".join(title_lines), color=C["png-text"], fontsize=15, linespacing=1.5, y=0.985, va="top")
+    title = fig.suptitle("\n".join(title_lines), color=C["png-text"], fontsize=15, linespacing=1.5, y=0.985, va="top")
+    _fit_width(fig, title, 0.96)
     fig.subplots_adjust(left=0.07, right=0.97, bottom=0.08, top=0.92 - 0.035 * (n - 1))
     if before_save is not None:
         before_save(fig, ax_v, ax_i)  # SDL_CycleLogger が線を足す

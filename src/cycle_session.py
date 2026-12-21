@@ -65,6 +65,7 @@ COLUMNS = ["日時", "経過時間[s]", "サイクル", "区間", "電圧[V]", "
            "Flags", "満充電判定", "SOH生値"]
 CYCLE_COLUMNS = ["サイクル", "充電時間[s]", "充電完了", "充電量[mAh]", "放電時間[s]", "放電容量[mAh]", "電力量[Wh]",
                  "放電後SOC[%]", "SOH[%]", "満充電容量[mAh]"]
+CAPACITY_TITLE_MAX = 5  # 画像タイトルに並べる放電容量の数（超えたら最初と最後だけ）
 
 
 class CycleStartError(Exception):
@@ -274,19 +275,23 @@ class CycleSession:
     def title_lines(self, base: str | None = None) -> list[str]:
         c = self.cond
         lines = [base or self.base_name or "（未開始）"]
-        second = [f"型番: {c.model}"] if c.model else []
-        second += [f"放電電流: {c.current:.3f} A", f"終止電圧: {c.cutoff:.3f} V",
-                   f"充電完了: BQ27426 の満充電判定（{c.charge_done_ma:g} mA 以下 {c.charge_fc_wait_s / 60:g} 分でも）"
-                   f" または {c.charge_max_h:g} 時間",
-                   f"{c.cycles} サイクル（{c.start_with}から）", f"休止 {c.rest_s:g} 秒"]
+        # 画像の上が見切れないよう、2 行目は型番・放電条件・サイクル数だけにする（充電条件・休止は CSV に残る）
+        second = [c.model] if c.model else []
+        second += [f"放電 {c.current:.3f} A → {c.cutoff:.3f} V", f"{c.cycles} サイクル"]
         lines.append(" / ".join(second))
-        done = [r for r in self.records if r.discharge_mah is not None]
+        done = [r.discharge_mah for r in self.records if r.discharge_mah is not None]
+        third = []
         if done:
-            lines.append("放電容量: " + " / ".join(f"{r.discharge_mah:.1f}" for r in done) + " mAh")
+            if len(done) <= CAPACITY_TITLE_MAX:
+                third.append("放電容量: " + " / ".join(f"{m:.1f}" for m in done) + " mAh")
+            else:
+                third.append(f"放電容量（{len(done)} 回）: 最初 {done[0]:.1f} / 最後 {done[-1]:.1f} mAh")
         if self.result is not None:
-            lines.append(f"終了理由: {self.result.end_reason}")
-            if self.result.anomaly:
-                lines.append(f"異常: {self.result.anomaly.split('。')[0]}")
+            third.append(f"終了理由: {self.result.end_reason}")
+        if third:
+            lines.append(" / ".join(third))
+        if self.result is not None and self.result.anomaly:
+            lines.append(f"異常: {self.result.anomaly.split('。')[0]}")
         return lines
 
     # ---- 開始 ----
