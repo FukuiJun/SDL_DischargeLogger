@@ -275,9 +275,10 @@ class CycleSession:
     def title_lines(self, base: str | None = None) -> list[str]:
         c = self.cond
         lines = [base or self.base_name or "（未開始）"]
-        # 画像の上が見切れないよう、2 行目は型番・放電条件・サイクル数だけにする（充電条件・休止は CSV に残る）
+        # 画像の上が見切れないよう、2 行目は型番・放電条件・充電の終了電流・サイクル数だけにする（ほかは CSV に残る）
         second = [c.model] if c.model else []
-        second += [f"放電 {c.current:.3f} A → {c.cutoff:.3f} V", f"{c.cycles} サイクル"]
+        second += [f"放電 {c.current:.3f} A → {c.cutoff:.3f} V", f"終了電流 {c.charge_done_ma:g} mA",
+                   f"{c.cycles} サイクル"]
         lines.append(" / ".join(second))
         done = [r.discharge_mah for r in self.records if r.discharge_mah is not None]
         third = []
