@@ -61,6 +61,33 @@ def _finish_axes(ax_v, ax_i, t, v, gv, gi, cutoff, set_current) -> None:
     ax_i.yaxis.set_major_formatter(FuncFormatter(lambda y, _p: f"{y:+.0f}" if y else "0"))
 
 
+AMOUNT_COLORS = {"充電": "#8b4513", "放電": "#283c96"}  # 充電量は茶色、放電量は藍色
+AMOUNT_Y = 0.78          # 上段の高さに対する文字の位置
+AMOUNT_FONT = 13
+AMOUNT_FONT_MIN = 7
+
+
+def _draw_amounts(fig, ax_v, amounts: Sequence[tuple[float, float, str, float]]) -> None:
+    """充電・放電の区間の真ん中に mAh を書く。区間が狭いときは文字を小さくして区間の幅に収める"""
+    if not amounts:
+        return
+    renderer = fig.canvas.get_renderer()
+    trans = ax_v.get_xaxis_transform()  # 横は経過時間 [h]、縦は上段の高さの割合
+    for start, end, phase, mah in amounts:
+        color = AMOUNT_COLORS.get(phase)
+        if color is None:
+            continue
+        x0, x1 = start / 3600, end / 3600
+        text = ax_v.text((x0 + x1) / 2, AMOUNT_Y, f"{mah:.0f}mAh", transform=trans, ha="center", va="center",
+                         color=color, fontsize=AMOUNT_FONT, fontweight="bold", zorder=5, clip_on=True)
+        px0 = ax_v.transData.transform((x0, 0))[0]
+        px1 = ax_v.transData.transform((x1, 0))[0]
+        size = AMOUNT_FONT
+        while size > AMOUNT_FONT_MIN and text.get_window_extent(renderer).width > (px1 - px0) * 0.95:
+            size -= 0.5
+            text.set_fontsize(size)
+
+
 class CycleLcdPlot(plotting.LcdPlot):
     """画面の 2 段グラフ（plotting.LcdPlot に BQ27426 の電圧と上下対称の電流軸を足したもの）"""
 
@@ -151,13 +178,15 @@ def soh_changes(t: Sequence[float], soc: Sequence[float], soh: Sequence[float]) 
 
 def render_png(path: Path, t: Sequence[float], v: Sequence[float], gv: Sequence[float], gi: Sequence[float],
                cutoff: float | None, set_current: float | None, title_lines: list[str],
-               markers: Sequence[float] = ()):
-    """1600×1000 px の白背景 PNG（横軸は測定全体）。上段は SDL（青）と BQ27426（灰）の電圧、下段は BQ27426 の電流"""
+               markers: Sequence[float] = (), amounts: Sequence[tuple[float, float, str, float]] = ()):
+    """1600×1000 px の白背景 PNG（横軸は測定全体）。上段は SDL（青）と BQ27426（灰）の電圧、下段は BQ27426 の電流。
+    amounts: 条件に達して終えた充電・放電の (開始 [s], 終了 [s], "充電"/"放電", mAh)。区間の上に充電量（茶）・放電量（藍）を書く"""
     def add(fig, ax_v, ax_i):
         (ax_v._sdl_gauge,) = ax_v.plot([], [], color="#6a7076", linewidth=1.2)
         ax_i.axhline(0.0, color=C["png-text"], linewidth=0.8)
         _finish_axes(ax_v, ax_i, t, v, gv, gi, cutoff, set_current)
         ax_v.legend([ax_v._sdl_line, ax_v._sdl_gauge], ["SDL", "BQ27426"], loc="upper right", fontsize=11)
+        _draw_amounts(fig, ax_v, amounts)
 
     return plotting.render_png(path, t, v, gi, cutoff, None, title_lines, markers=markers, lower=LOWER,
                                before_save=add, upper_ratio=GOLDEN)  # 電圧 : 電流 = 黄金比

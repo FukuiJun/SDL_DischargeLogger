@@ -211,6 +211,7 @@ class CycleSession:
         self.latest: CycleSample | None = None
         self.result: CycleResult | None = None
         self._marks: list[float] = []
+        self._amounts: list[tuple[float, float, str, float]] = []  # 条件で終えた充電・放電の (開始, 終了 [s], 区間, mAh)
         self._integrator = Integrator()            # 放電（SDL の電流・電力）
         self._charge_integrator = Integrator()     # 充電（BQ27426 の電流）
         self._writer: PartialWriter | None = None
@@ -262,6 +263,16 @@ class CycleSession:
         """(経過時間, SDL の電圧, BQ27426 の電圧, BQ27426 の電流 [mA])。測れなかった点は nan"""
         with self._data_lock:
             return list(self._t), list(self._v), list(self._gv), list(self._gi)
+
+    def amounts(self) -> list[tuple[float, float, str, float]]:
+        """条件に達して終えた充電・放電ごとの (開始 [s], 終了 [s], 区間, 充電量・放電量 [mAh])（画像に書く）"""
+        return list(self._amounts)
+
+    def _add_amount(self, phase: str, mah: float) -> None:
+        if self.start_monotonic is None or self.phase_start is None:
+            return
+        now = time.monotonic()
+        self._amounts.append((self.phase_start - self.start_monotonic, now - self.start_monotonic, phase, mah))
 
     def markers(self) -> list[float]:
         """充電・放電を切り替えた経過時間 [s]（グラフの縦線）"""
@@ -425,6 +436,7 @@ class CycleSession:
         r.charge_end = reason
         r.charge_mah = self._charge_integrator.mah
         log.info("充電完了（%s）%.0fs %.1fmAh", reason, r.charge_s, r.charge_mah)
+        self._add_amount(PHASE_CHARGE, r.charge_mah)
         return self._after(PHASE_CHARGE)
 
     def _end_discharge(self) -> bool:
@@ -437,6 +449,7 @@ class CycleSession:
         g = self.latest.gauge if self.latest else None
         r.end_soc, r.soh, r.full = (g.soc, g.soh, g.full) if g else (None, None, None)
         log.info("%d サイクル目の放電完了 %.1fmAh", self.cycle, r.discharge_mah)
+        self._add_amount(PHASE_DISCHARGE, r.discharge_mah)
         return self._after(PHASE_DISCHARGE)
 
     # ---- 測定スレッド ----
@@ -759,7 +772,8 @@ class CycleSession:
         try:
             t, v, gv, gi = self.graph_data()
             cycle_plotting.render_png(paths["png"], t, v, gv, gi, self.cond.cutoff, self.cond.current,
-                                      self.title_lines(paths["csv"].stem), markers=self.markers())
+                                      self.title_lines(paths["csv"].stem), markers=self.markers(),
+                                      amounts=self.amounts())
             result.png_path = paths["png"]
         except Exception as e:  # noqa: BLE001 - グラフの失敗で CSV を失わない
             log.exception("グラフ画像を保存できません")

@@ -1118,7 +1118,7 @@ class CycleApp:
         t, v, gv, gi = s.graph_data()
         try:
             cycle_plotting.render_png(path, t, v, gv, gi, s.cond.cutoff, s.cond.current, s.title_lines(),
-                                      markers=s.markers())
+                                      markers=s.markers(), amounts=s.amounts())
         except Exception as e:  # noqa: BLE001
             log.exception("グラフを保存できません")
             self.message(f"グラフを保存できませんでした: {path}", "error")

@@ -934,3 +934,30 @@ def test_png_title_shrinks_to_fit(tmp_path):
     title = fig._suptitle
     assert title.get_fontsize() < 15
     assert title.get_window_extent(fig.canvas.get_renderer()).width <= fig.bbox.width
+
+
+def test_png_amounts(tmp_path):
+    """条件で終えた充電・放電の区間の真ん中に、充電量（茶）・放電量（藍）を mAh で書く"""
+    amounts = [(0, 8600, "放電", 956.8), (11600, 20000, "充電", 1003.2)]
+    fig = cycle_plotting.render_png(tmp_path / "c.png", [0, 10000, 20000], [3.8, 3.6, 4.1], [3.8, 3.6, 4.1],
+                                    [-400, 0, 400], 3.0, 0.4, ["t"], amounts=amounts)
+    ax_v = fig.axes[0]
+    texts = {t.get_text(): t for t in ax_v.texts}
+    assert texts["957mAh"].get_color() == cycle_plotting.AMOUNT_COLORS["放電"]
+    assert texts["1003mAh"].get_color() == cycle_plotting.AMOUNT_COLORS["充電"]
+    assert abs(texts["957mAh"].get_position()[0] - 4300 / 3600) < 1e-9
+
+
+def test_amounts_only_when_condition_reached(bench, tmp_path):
+    """条件で終えた区間だけ amounts に入る（手動停止で途中の区間は入らない）"""
+    fake, ard = bench
+    sdl, a = clients(fake, ard)
+    s = CycleSession(sdl, a, tmp_path, cond(cycles=1, final_charge=False))
+    s.start()
+    r = run_until_finished(s)
+    assert r.end_reason == "完了"
+    kinds = [k for _s, _e, k, _m in s.amounts()]
+    assert kinds == ["充電", "放電"]
+    for start, end, _k, mah in s.amounts():
+        assert end > start and mah >= 0
+    assert s.amounts()[1][3] == s.records[0].discharge_mah
