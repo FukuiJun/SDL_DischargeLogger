@@ -1,5 +1,6 @@
 # 実行に必要（tkinter は Python 標準）
 matplotlib>=3.8
+pyserial>=3.5     # SDL_CycleLogger の Arduino との通信
 # 開発・ビルドに必要
 pytest>=8
 pyinstaller>=6.6

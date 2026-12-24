@@ -1,16 +1,23 @@
-"""アプリのアイコンを作る（デザイン案B「液晶カーブ」）
+"""アプリのアイコンを作る
 
-    python tools/make_icon.py
+    python tools/make_icon.py            # 両方
+    python tools/make_icon.py cycle      # SDL_CycleLogger だけ
 
-assets/icon.svg と同じ形（512×512 の座標）を Pillow で描き、次を作り直す:
-    assets/app.ico         exe とウィンドウのアイコン（16〜256 px を 1 ファイルに）
-    assets/icon_<n>.png    ウィンドウのアイコン用（16 / 32 / 48 / 256 px）
+筐体（ボタン・端子）は共通で、液晶の中だけがアプリごとに違う。512×512 の座標で Pillow で描き、次を作り直す:
+    SDL_DischargeLogger（デザイン案B「液晶カーブ」。元の図 assets/icon.svg）
+        assets/app.ico               exe とウィンドウのアイコン（16〜256 px を 1 ファイルに）
+        assets/icon_<n>.png          ウィンドウのアイコン用（16 / 32 / 48 / 256 px）
+    SDL_CycleLogger（液晶に循環の矢印。元の図 assets/cycle_icon.svg）
+        assets/cycle.ico
+        assets/cycle_icon_<n>.png
 
-形や色を変えるときは assets/icon.svg とこのファイルの両方を直す。
+形や色を変えるときは SVG とこのファイルの両方を直す。
 """
 
 from __future__ import annotations
 
+import math
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -35,7 +42,33 @@ COLORS = {
     "plus": "#d23a2f",       # 赤の端子
     "minus": "#1d1f21",      # 黒の端子
     "ring": "#f4f5f6",       # 端子の白い縁
+    "charge": "#f4823b",     # CycleLogger：上の矢印（充電）
+    "discharge": "#fcb63c",  # CycleLogger：下の矢印（放電）
 }
+
+# アプリごとの出力先: 名前 → (ico, PNG の接頭辞)
+OUTPUTS = {"discharge": ("app.ico", "icon_"), "cycle": ("cycle.ico", "cycle_icon_")}
+
+# CycleLogger の循環矢印（液晶の中心 256,228 を中心に 2 本。cycle_icon.svg の path と同じ形）
+ARROW_CX, ARROW_CY = 256, 228
+ARROW_R, ARROW_W, ARROW_HEAD = 74, 18, 40   # 帯の中心の半径・帯の半分の太さ・矢じりの半分の幅
+ARROW_SPAN, ARROW_TIP = (8, 150), 38        # 帯の角度（度・反時計回り）・矢じりの先までの角度
+
+
+def arrow_points(rotate: float = 0.0, n: int = 64) -> list[tuple[float, float]]:
+    """循環矢印 1 本の輪郭（512 座標）。rotate=180 でもう 1 本（下側）になる"""
+    cx, cy = ARROW_CX, ARROW_CY
+
+    def pt(r, a):
+        t = math.radians(a + rotate)
+        return cx + r * math.cos(t), cy - r * math.sin(t)
+
+    a0, a1 = ARROW_SPAN
+    ro, ri = ARROW_R + ARROW_W, ARROW_R - ARROW_W
+    outer = [pt(ro, a0 + (a1 - a0) * k / n) for k in range(n + 1)]
+    head = [pt(ARROW_R + ARROW_HEAD, a1), pt(ARROW_R, a1 + ARROW_TIP), pt(ARROW_R - ARROW_HEAD, a1)]
+    inner = [pt(ri, a1 - (a1 - a0) * k / n) for k in range(n + 1)]
+    return outer + head + inner
 
 
 def cubic(p0, p1, p2, p3, n=48):
@@ -48,7 +81,7 @@ def cubic(p0, p1, p2, p3, n=48):
     return pts
 
 
-def draw_master(size: int = SUPER) -> Image.Image:
+def draw_master(size: int = SUPER, app: str = "discharge") -> Image.Image:
     s = size / BASE
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -78,6 +111,26 @@ def draw_master(size: int = SUPER) -> Image.Image:
     rrect(40, 40, 472, 472, 26, c["chassis"])
     rrect(84, 96, 428, 360, 10, c["bezel"])
     rrect(104, 116, 408, 340, 4, c["lcd"])
+    if app == "cycle":
+        draw_arrows(d, s)
+    else:
+        draw_curve(d, s, round_line)
+    for x0 in (106, 150, 194):
+        rrect(x0, 398, x0 + 34, 424, 6, c["key"], c["key_edge"], 3)
+    circle(325, 411, 28, c["plus"], c["ring"], 6)
+    circle(397, 411, 28, c["minus"], c["ring"], 6)
+    return img
+
+
+def draw_arrows(d: ImageDraw.ImageDraw, s: float) -> None:
+    """SDL_CycleLogger：充電（上）と放電（下）がくり返す循環の矢印"""
+    for rotate, color in ((0, COLORS["charge"]), (180, COLORS["discharge"])):
+        d.polygon([(x * s, y * s) for x, y in arrow_points(rotate)], fill=color)
+
+
+def draw_curve(d: ImageDraw.ImageDraw, s: float, round_line) -> None:
+    """SDL_DischargeLogger：放電カーブ・終止電圧・電流"""
+    c = COLORS
     # 終止電圧の破線（線 26・間隔 16）
     x = 120
     while x < 392:
@@ -88,11 +141,6 @@ def draw_master(size: int = SUPER) -> Image.Image:
         cubic((312, 196), (362, 212), (372, 224), (392, 282))[1:]
     round_line(curve, c["voltage"], 18)
     round_line([(124, 314), (392, 314)], c["current"], 14)
-    for x0 in (106, 150, 194):
-        rrect(x0, 398, x0 + 34, 424, 6, c["key"], c["key_edge"], 3)
-    circle(325, 411, 28, c["plus"], c["ring"], 6)
-    circle(397, 411, 28, c["minus"], c["ring"], 6)
-    return img
 
 
 def render(size: int, master: Image.Image | None = None) -> Image.Image:
@@ -100,17 +148,23 @@ def render(size: int, master: Image.Image | None = None) -> Image.Image:
     return master.resize((size, size), Image.LANCZOS)
 
 
-def main() -> None:
-    ASSETS.mkdir(exist_ok=True)
-    master = draw_master()
+def make(app: str) -> None:
+    ico, prefix = OUTPUTS[app]
+    master = draw_master(app=app)
     images = {n: render(n, master) for n in ICO_SIZES}
     largest = images[ICO_SIZES[-1]]
-    largest.save(ASSETS / "app.ico", format="ICO", sizes=[(n, n) for n in ICO_SIZES],
+    largest.save(ASSETS / ico, format="ICO", sizes=[(n, n) for n in ICO_SIZES],
                  append_images=[images[n] for n in ICO_SIZES[:-1]])
     for n in PNG_SIZES:
-        images[n].save(ASSETS / f"icon_{n}.png")
-    print(f"作成しました: {ASSETS / 'app.ico'}（{', '.join(map(str, ICO_SIZES))} px）")
+        images[n].save(ASSETS / f"{prefix}{n}.png")
+    print(f"作成しました: {ASSETS / ico}（{', '.join(map(str, ICO_SIZES))} px）")
+
+
+def main(argv: list[str] | None = None) -> None:
+    ASSETS.mkdir(exist_ok=True)
+    for app in (argv if argv else list(OUTPUTS)):
+        make(app)
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

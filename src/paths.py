@@ -30,13 +30,18 @@ def resource_dir() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def icon_ico() -> Path:
-    return resource_dir() / "assets" / "app.ico"
+# アプリごとのアイコン: 名前 → (ico, PNG の接頭辞)。"app" は SDL_DischargeLogger、"cycle" は SDL_CycleLogger
+ICONS = {"app": ("app.ico", "icon_"), "cycle": ("cycle.ico", "cycle_icon_")}
+ICON_PNG_SIZES = (256, 48, 32, 16)
 
 
-def icon_pngs() -> list[Path]:
+def icon_ico(app: str = "app") -> Path:
+    return resource_dir() / "assets" / ICONS[app][0]
+
+
+def icon_pngs(app: str = "app") -> list[Path]:
     """ウィンドウのアイコン用 PNG（大きい順）"""
-    return [resource_dir() / "assets" / f"icon_{n}.png" for n in (256, 48, 32, 16)]
+    return [resource_dir() / "assets" / f"{ICONS[app][1]}{n}.png" for n in ICON_PNG_SIZES]
 
 
 def settings_path() -> Path:

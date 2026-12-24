@@ -1,7 +1,7 @@
 """設定ファイル（sdl_logger_settings.json）の読み書き
 
-保存する項目: IP、ポート、保存先フォルダ、放電電流、終止電圧、取得周期、
-オプション（測定中継続表示・測定終了音・負荷側終止電圧・オフセット）。
+保存する項目: IP、ポート、保存先フォルダ、放電モード、放電電流、放電電力、連続放電の倍率・待機・回数、終止電圧、取得周期、
+オプション（測定中継続表示・測定終了音・オフセット）。
 メーカー・満充電電圧・型番・備考は保存しない（前回の値が残って誤記録になるのを防ぐ）。
 """
 
@@ -13,6 +13,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 
 import paths
+from recorder import DEFAULT_RATIO, MODE_CC, MODE_SERIES, MODES
 
 log = logging.getLogger("sdl.settings")
 
@@ -20,9 +21,13 @@ DEFAULT_HOST = "192.168.10.2"
 DEFAULT_PORT = 5025
 
 CURRENT_RANGE = (0.001, 5.000)
+POWER_RANGE = (0.001, 20.000)   # CP モードの放電電力 [W]
 CUTOFF_RANGE = (2.000, 4.200)
 INTERVAL_RANGE = (0.2, 60.0)
 REST_RANGE = (0.0, 7200.0)  # オフセット（放電前・放電後に負荷 OFF のまま電圧を記録する時間）[s]
+WAIT_RANGE = (0.0, 7200.0)  # 連続放電の待機 [s]
+COUNT_RANGE = (2, 20)       # 連続放電の放電回数（最後の回の電流が 1 mA 以上になるかは別に確かめる）
+RATIO_RANGE = (0.01, 1.0)   # 連続放電で、次の回の電流にかける倍率（1 より大きくはできない）
 PORT_RANGE = (1, 65535)
 
 
@@ -31,15 +36,19 @@ class Settings:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     folder: str = ""
+    mode: str = MODE_CC     # 放電モード（CC / CP）
     current: float = 0.400  # 初めて起動したとき（設定ファイルが無いとき）の放電電流
+    power: float = 1.500    # 同じく CP モードの放電電力（0.4 A × 3.7 V くらい）
     cutoff: float = 3.500   # 同じく終止電圧
     interval: float = 1.0
     keep_awake: bool = True  # ［測定中継続表示］測定中は画面を消さない・ロックしない・スリープしない
     sound: bool = True       # ［測定終了音］放電が終わったら音で知らせる
-    auto_von: bool = True    # ［負荷側終止電圧］開始時に SDL の Von を終止電圧 −0.1 V に設定する
     rest: bool = False       # オフセットを設定する（チェックしたときだけ下の秒数を使う）
     pre_rest: float = 0.0    # オフセット 放電前 [s]
     post_rest: float = 0.0   # オフセット 放電後 [s]
+    wait: float = 600.0      # 連続放電の待機 [s]
+    count: int = 4           # 連続放電の放電回数
+    ratio: float = DEFAULT_RATIO  # 連続放電で、次の回の電流にかける倍率
 
 
 def _in_range(value, lo, hi) -> bool:
@@ -65,11 +74,21 @@ def load(path: Path | None = None) -> Settings:
         s.port = data["port"]
     if isinstance(data.get("folder"), str) and data["folder"] and Path(data["folder"]).is_dir():
         s.folder = data["folder"]
-    for name, rng in (("current", CURRENT_RANGE), ("cutoff", CUTOFF_RANGE), ("interval", INTERVAL_RANGE),
+    if data.get("mode") in MODES:
+        s.mode = data["mode"]
+    elif data.get("mode") == "HALF":  # v1.2.0 の「連続半減」は今の連続放電
+        s.mode = MODE_SERIES
+    for name, rng in (("current", CURRENT_RANGE), ("power", POWER_RANGE), ("cutoff", CUTOFF_RANGE), ("interval", INTERVAL_RANGE),
                       ("pre_rest", REST_RANGE), ("post_rest", REST_RANGE)):
         if _in_range(data.get(name), *rng):
             setattr(s, name, float(data[name]))
-    for name in ("keep_awake", "sound", "auto_von", "rest"):
+    if _in_range(data.get("wait"), *WAIT_RANGE):
+        s.wait = float(data["wait"])
+    if isinstance(data.get("count"), int) and _in_range(data["count"], *COUNT_RANGE):
+        s.count = data["count"]
+    if _in_range(data.get("ratio"), *RATIO_RANGE):
+        s.ratio = float(data["ratio"])
+    for name in ("keep_awake", "sound", "rest"):
         if isinstance(data.get(name), bool):
             setattr(s, name, data[name])
     return s
